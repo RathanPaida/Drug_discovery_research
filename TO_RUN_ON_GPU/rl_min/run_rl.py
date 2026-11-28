@@ -354,15 +354,44 @@ def main(argv=None) -> int:
 
     first = float(np.mean([h["score_mean"] for h in hist[:10]]))
     last = float(np.mean([h["score_mean"] for h in hist[-10:]]))
-    verdict = "LEARNED" if last > base["score_mean"] * 1.5 else "NO CLEAR IMPROVEMENT"
+    # A COLLAPSE IS NOT A SCORE, SO THE VERDICT CANNOT BE ONE. This was
+    #     "LEARNED" if last > base["score_mean"] * 1.5 else "NO CLEAR IMPROVEMENT"
+    # and mean reward rises in BOTH degenerate directions: a policy emitting one molecule
+    # 128 times gets it scored 128 times, and a policy emitting garbage gets the floor. On
+    # the v3/v4 campaign that produced two sentences that were false about what happened --
+    #   grpo      uniqueness 0.175, 9.9 scaffolds of 128   -> "LEARNED"
+    #   gflownet  validity 0.002, 0.2 scaffolds of 128     -> "NO CLEAR IMPROVEMENT"
+    # the second reading as though trajectory balance had merely underperformed. grpo's
+    # agent then supplied 9,683 of the 200,000 unique SMILES Stage 8 needs and its cycle
+    # produced nothing; gflownet's wrote a header and no rows.
+    from rl_min.algos.common import degeneracy_report
+    degen = degeneracy_report(hist, cfg.batch_size)
+    if degen["degenerate"]:
+        verdict = "DEGENERATE"
+    elif last > base["score_mean"] * 1.5:
+        verdict = "LEARNED"
+    else:
+        verdict = "NO CLEAR IMPROVEMENT"
     meta.update({"prior_baseline": base["score_mean"], "first_10_mean": first,
                  "last_10_mean": last, "verdict": verdict,
+                 "degeneracy": degen,
+                 "aborted": bool(hist and hist[-1].get("aborted")),
                  "replay_best": max(replay.scores) if replay.scores else 0.0})
     (out / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
 
     print(f"\n[result] prior baseline {base['score_mean']:.4f} | "
           f"first-10-step mean {first:.4f} | last-10-step mean {last:.4f}")
     print(f"[result] {verdict}  (agent must beat the prior baseline, not just its own start)")
+    t = degen["tail"]
+    print(f"[result] tail diversity: validity {t.get('validity', float('nan')):.3f} | "
+          f"uniqueness {t.get('uniqueness', float('nan')):.3f} | "
+          f"{t.get('n_scaffolds', float('nan')):.1f} scaffolds per batch of {cfg.batch_size}")
+    if degen["degenerate"]:
+        print(f"[result] DEGENERATE: {degen['reason']}")
+        print(f"[result] The reward curve above describes a policy that has stopped "
+              f"producing a diverse set of molecules. Stage 8 needs al.pool_size UNIQUE "
+              f"molecules from this agent and will fail closed. Do not report this as a "
+              f"property of the algorithm.")
     if a.scorer == "standalone":
         print("[result] NOTE: standalone reward -- this says the optimiser works, not that "
               "the molecules are good. Re-run with --scorer pipeline for a claim.")

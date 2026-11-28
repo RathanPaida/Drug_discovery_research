@@ -282,7 +282,14 @@ rl:
   grpo:       {pg_advantage: grpo, pg_clip: 0.2, pg_epochs: 1, kl_coef: 0.02, kl_target: null}
   rloo:       {pg_advantage: rloo, kl_coef: 0.02, kl_target: null}
   ppo:        {pg_advantage: mean, pg_clip: 0.2, pg_epochs: 4, kl_coef: 0.02, kl_target: null}
-  gflownet:   {gfn_beta: 1.0, gfn_r_floor: 1.0e-4, gfn_logz_lr: 0.1, gfn_prior_weight: 0.0}
+  # gfn_prior_weight was 0.0 -- pure trajectory balance. TB constrains log_z AGAINST
+  # the policy likelihood, not the policy itself, so it is satisfied just as well by
+  # an agent drifting to invalid strings with log_z rising to match. That is what the
+  # v3 run did: validity 0.912 -> 0.002, log_z 0.10 -> 93.72, score_mean 0.0000, and a
+  # candidates file with a header and no rows. The anchor penalises exactly that
+  # direction (agent_nll > prior_nll) and is the thing that pins validity. Sweep it.
+  gflownet:   {gfn_beta: 1.0, gfn_r_floor: 1.0e-4, gfn_logz_lr: 0.1, gfn_prior_weight: 1.0,
+               gfn_logz_max: 60.0, gfn_guard_after: 100, gfn_guard_every: 25}
 rl_min:
   corpus: unique_molecules_788k.parquet
   corpus_col: canonical_smiles

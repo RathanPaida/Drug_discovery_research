@@ -284,7 +284,7 @@ rl:
   grpo:       {pg_advantage: grpo, pg_clip: 0.2, pg_epochs: 1, kl_coef: 0.02, kl_target: null}
   rloo:       {pg_advantage: rloo, kl_coef: 0.02, kl_target: null}
   ppo:        {pg_advantage: mean, pg_clip: 0.2, pg_epochs: 4, kl_coef: 0.02, kl_target: null}
-  gflownet:   {gfn_beta: 1.0, gfn_r_floor: 1.0e-4, gfn_logz_lr: 0.1, gfn_prior_weight: 0.0}
+  gflownet:   {gfn_beta: 1.0, gfn_r_floor: 1.0e-4, gfn_logz_lr: 0.1, gfn_prior_weight: 1.0, gfn_logz_max: 60.0, gfn_guard_after: 100, gfn_guard_every: 25}
 rl_min:
   corpus: unique_molecules_788k.parquet
   corpus_col: canonical_smiles

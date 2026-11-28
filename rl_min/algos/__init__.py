@@ -69,7 +69,8 @@ EXTRA_CONFIG_KEYS = {
     "grpo": ("pg_advantage", "pg_clip", "pg_epochs", "kl_coef", "kl_target"),
     "drgrpo": ("pg_advantage", "pg_clip", "pg_epochs", "kl_coef", "kl_target"),
     "rloo": ("pg_advantage", "kl_coef", "kl_target"),
-    "gflownet": ("gfn_beta", "gfn_r_floor", "gfn_logz_lr", "gfn_prior_weight"),
+    "gflownet": ("gfn_beta", "gfn_r_floor", "gfn_logz_lr", "gfn_prior_weight",
+                 "gfn_logz_max", "gfn_guard_after", "gfn_guard_every"),
 }
 
 

@@ -66,6 +66,8 @@ import time
 import numpy as np
 import torch
 
+from .common import degeneracy_report
+
 
 def train_gflownet(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, logger=None):
     """Trajectory-balance GFlowNet. Same contract as `train_dap`: -> (history, replay).
@@ -88,15 +90,37 @@ def train_gflownet(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, 
     beta = float(getattr(cfg, "gfn_beta", 1.0))
     r_floor = float(getattr(cfg, "gfn_r_floor", 1e-4))
     logz_lr = float(getattr(cfg, "gfn_logz_lr", 1e-1))
-    prior_w = float(getattr(cfg, "gfn_prior_weight", 0.0))
+    prior_w = float(getattr(cfg, "gfn_prior_weight", 1.0))
+    logz_max = float(getattr(cfg, "gfn_logz_max", 60.0))
+    guard_after = int(getattr(cfg, "gfn_guard_after", 100))
+    guard_every = int(getattr(cfg, "gfn_guard_every", 25))
 
     # The learnable partition function. Initialised at 0 rather than at a guess: its scale
     # is learned within a few dozen steps and a wrong initialisation only costs those.
+    #
+    # WHY IT NEEDS BOUNDING, AND WHY THE PRIOR ANCHOR IS NOT OPTIONAL. Trajectory balance
+    # is satisfied whenever `log_z + log_pf - beta*log_r == 0`. That is a constraint on the
+    # RELATIONSHIP between log_z and the policy's likelihood, not on the policy itself, so
+    # it has a degenerate solution: let the agent drift to long, low-probability garbage
+    # and let log_z rise to match. Nothing in the TB loss prefers valid molecules.
+    #
+    # The v3 campaign walked straight into it. With `gfn_prior_weight: 0.0` -- pure TB, as
+    # both shipped configs had it -- validity fell 0.912 -> 0.002 over 1000 steps while
+    # log_z climbed 0.10 -> 93.72 and score_mean reached exactly 0.0000. The cycle that
+    # consumed the result wrote a header and no rows.
+    #
+    # Three things hold it now: the prior anchor below (now on by default -- it penalises
+    # precisely the drift direction, `agent_nll > prior_nll`), log_z in the gradient-norm
+    # clip (it was EXCLUDED, which is how the one parameter with a 1000x learning rate was
+    # the only one unclipped), and this ceiling. log_z* = beta*log_r - log_pf, and with the
+    # anchor holding log_pf near the prior's ~-25 nats and log_r >= log(r_floor) = -9.2,
+    # log_z* is about 16; 60 is generous headroom and still far below a runaway.
     log_z = torch.zeros(1, device=device, requires_grad=True)
     opt = torch.optim.Adam([
         {"params": list(agent.parameters()), "lr": cfg.lr},
         {"params": [log_z], "lr": logz_lr},
     ])
+    logz_clamped = 0
 
     dfilter = ScaffoldFilter(cfg.df_bucket, cfg.df_min_score)
     replay = ReplayMemory(cfg.replay_size)
@@ -144,8 +168,16 @@ def train_gflownet(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, 
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(agent.parameters(), cfg.grad_clip)
+        # log_z INCLUDED: it carries the 1e-1 learning rate against the policy's 1e-4, and
+        # leaving it out of the clip is what let it ramp at ~logz_lr per step for 1000
+        # steps unopposed (0.10 -> 93.72, which is 0.094/step: Adam's normalised step
+        # times the learning rate, in one direction, every step).
+        torch.nn.utils.clip_grad_norm_(list(agent.parameters()) + [log_z], cfg.grad_clip)
         opt.step()
+        with torch.no_grad():
+            if float(log_z.item()) > logz_max or float(log_z.item()) < -logz_max:
+                logz_clamped += 1
+                log_z.clamp_(-logz_max, logz_max)
 
         replay.add([s_ for s_, v in zip(smis, valid) if v],
                    [r for r, v in zip(score, valid) if v])
@@ -157,6 +189,7 @@ def train_gflownet(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, 
              "score_mean": float(score.mean()),
              "score_max": float(score.max()) if score.size else 0.0,
              "n_floored": n_floored, "beta": beta,
+             "logz_clamped": logz_clamped, "prior_weight": prior_w,
              "validity": float(valid.mean()),
              "uniqueness": len({s_ for s_ in smis if s_}) / max(len(smis), 1),
              "novel_frac": len(fresh) / max(len(smis), 1),
@@ -168,4 +201,21 @@ def train_gflownet(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, 
         history.append(m)
         if logger and step % log_every == 0:
             logger(m)
+
+        # STOP A DEGENERATE RUN RATHER THAN FINISHING IT. The v3 gflownet run spent all
+        # 1000 steps -- 50 minutes of H100 -- after validity had already fallen through
+        # the floor, then handed Stage 8 an agent that could not produce a single scorable
+        # molecule. More steps do not recover a policy emitting 99.8% invalid SMILES, and
+        # the history up to the abort is the diagnosis, so it is kept and returned.
+        if step >= guard_after and step % guard_every == 0:
+            d = degeneracy_report(history, cfg.batch_size)
+            if d["degenerate"]:
+                m["aborted"] = True
+                m["abort_reason"] = d["reason"]
+                print(f"[gflownet] ABORTING at step {step}: {d['reason']}", flush=True)
+                print(f"[gflownet]   log_z={float(log_z.item()):.2f} "
+                      f"(clamped on {logz_clamped} steps), prior_weight={prior_w}. "
+                      f"This run is degenerate, not merely unsuccessful -- do not report "
+                      f"it as a property of trajectory balance.", flush=True)
+                break
     return history, replay

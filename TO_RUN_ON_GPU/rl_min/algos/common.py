@@ -178,6 +178,73 @@ def approx_kl(logp_new, logp_old, n_tokens=None):
     return float(np.mean(np.exp(d) - 1 - d))
 
 
+# --------------------------------------------------------------- run degeneracy
+
+
+#: Tail fractions below which a finished RL run is reporting a COLLAPSE, not a result.
+#: Set from the v3/v4 campaign's own eight runs, where the gap is not close -- every
+#: healthy run sits an order of magnitude clear of every threshold:
+#:
+#:     run        validity   uniq    scaf/128   verdict it was given
+#:     ahc          0.983    0.955     0.910    LEARNED
+#:     augmem       0.925    1.000     0.908    LEARNED
+#:     dap          0.945    0.971     0.901    LEARNED
+#:     drgrpo       0.943    1.000     0.922    NO CLEAR IMPROVEMENT
+#:     ppo          0.967    1.000     0.898    LEARNED
+#:     rloo         0.840    1.000     0.836    NO CLEAR IMPROVEMENT
+#:     grpo         0.996  * 0.175   * 0.077    LEARNED            <- collapsed
+#:     gflownet   * 0.002    1.000   * 0.002    NO CLEAR IMPROVEMENT  <- degenerate
+#:
+#: `grpo` piled onto ten scaffolds and was called LEARNED because its mean score rose;
+#: `gflownet` emitted 99.8% invalid SMILES and was called NO CLEAR IMPROVEMENT, as though
+#: the algorithm had merely underperformed. Both sentences describe the reward curve of a
+#: policy that had stopped generating molecules. grpo could then supply only 9,683 of the
+#: 200,000 unique SMILES Stage 8 needs, so its cycle produced nothing at all.
+DEGENERACY_FLOORS = {"validity": 0.5, "uniqueness": 0.5, "scaffold_frac": 0.25}
+
+
+def degeneracy_report(history, batch_size, window=50, floors=None):
+    """Has this run collapsed? -> {"degenerate": bool, "reason": str, "tail": {...}}.
+
+    Reads the last `window` steps of a trainer's history (a list of dicts or anything
+    `pandas` would accept as records -- this does the arithmetic in pure numpy so it stays
+    importable without torch, like the rest of this module).
+
+    A COLLAPSE IS NOT A SCORE. Mean reward rises in both failure modes above: a policy that
+    emits one molecule 128 times scores it 128 times, and a policy emitting garbage scores
+    the floor. So the verdict cannot be a reward comparison alone, which is what
+    `rl_min/run_rl.py` had: `"LEARNED" if last > base * 1.5`. The three quantities here are
+    the ones that say whether the thing being scored is still a diverse set of molecules.
+    """
+    f = dict(DEGENERACY_FLOORS, **(floors or {}))
+    rows = list(history)[-int(window):]
+    if not rows:
+        return {"degenerate": False, "reason": "no history", "tail": {}}
+
+    def tail(key, default=float("nan")):
+        vals = [r[key] for r in rows if key in r and r[key] is not None]
+        return float(np.mean(vals)) if vals else default
+
+    n = max(int(batch_size), 1)
+    t = {"validity": tail("validity"), "uniqueness": tail("uniqueness"),
+         "n_scaffolds": tail("n_scaffolds"), "steps": len(rows)}
+    t["scaffold_frac"] = t["n_scaffolds"] / n if np.isfinite(t["n_scaffolds"]) else float("nan")
+
+    why = []
+    if np.isfinite(t["validity"]) and t["validity"] < f["validity"]:
+        why.append(f"validity {t['validity']:.3f} < {f['validity']} -- the agent is not "
+                   f"emitting parseable SMILES")
+    if np.isfinite(t["uniqueness"]) and t["uniqueness"] < f["uniqueness"]:
+        why.append(f"uniqueness {t['uniqueness']:.3f} < {f['uniqueness']} -- the batch is "
+                   f"mostly repeats of the same molecule")
+    if np.isfinite(t["scaffold_frac"]) and t["scaffold_frac"] < f["scaffold_frac"]:
+        why.append(f"{t['n_scaffolds']:.1f} scaffolds in a batch of {n} "
+                   f"({t['scaffold_frac']:.3f} < {f['scaffold_frac']}) -- mode collapse")
+    return {"degenerate": bool(why),
+            "reason": "; ".join(why) or "none",
+            "tail": t}
+
+
 # ----------------------------------------------------- uncertainty-penalised reward
 
 

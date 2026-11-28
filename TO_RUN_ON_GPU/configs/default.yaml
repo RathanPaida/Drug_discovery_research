@@ -390,7 +390,13 @@ rl:
     gfn_r_floor: 1.0e-4       # log R needs R > 0. n_floored is logged per step, so a run
                               # where most of the batch sat on the floor is visible.
     gfn_logz_lr: 0.1          # log Z needs a much larger learning rate than the policy
-    gfn_prior_weight: 0.0     # 0 = pure TB; raise to keep the prior's syntax as an anchor
+    gfn_prior_weight: 1.0     # NOT optional at 0: pure TB is satisfied by an agent that
+                              # drifts to invalid strings while log_z rises to match, and
+                              # the v3 run did exactly that (validity 0.912 -> 0.002,
+                              # log_z 0.10 -> 93.72). This anchors the prior's syntax.
+    gfn_logz_max: 60.0        # ceiling on |log_z|. log_z* = beta*log_r - log_pf ~ 16 here
+    gfn_guard_after: 100      # start checking for collapse after this many steps
+    gfn_guard_every: 25       # ... and every this many thereafter
 
 # ---------------- Stage 7 alternative backend: rl_min ----------------
 # In-process DAP trainer (rl_min/). Unlike the REINVENT path it needs no second conda env
