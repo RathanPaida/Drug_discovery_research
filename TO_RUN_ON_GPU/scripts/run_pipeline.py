@@ -61,6 +61,7 @@ class Stage:
 
 
 def build_plan(version: str, device: str, cycle: int, skip_retro: bool,
+               allow_small_pool: bool = False,
                zoo_tag: str = "core", zoo_repeats: int = 10, rl_algo: str = "dap",
                stack_metric: str = "spearman",
                sample_seed: int | None = None) -> list[Stage]:
@@ -207,6 +208,20 @@ def build_plan(version: str, device: str, cycle: int, skip_retro: bool,
                          # only difference between the eight runs the thing under test.
                          *(["--sample-seed", sample_seed] if sample_seed is not None else []),
                          *(["--skip-retro"] if skip_retro else []),
+                         # A COLLAPSED AGENT CANNOT FILL THE POOL. Stage 8 wants
+                         # al.pool_size unique SMILES and fails closed below that, which
+                         # is right: a survival rate over a starved pool is not the rate
+                         # it claims to be. But `ahc` on the v3 campaign could supply only
+                         # 162,587 of 200,000 unique molecules out of 803k draws (a 20%
+                         # unique rate against ppo's 100%), because it had collapsed --
+                         # its novel_frac fell from 0.999 to 0.377 over the run. So the
+                         # cycle produced NOTHING for one of only two objectives that
+                         # learned, and the shortfall had no route through this entry
+                         # point to be accepted deliberately. Forcing 200k by sampling
+                         # several times longer would just hide the collapse behind a
+                         # bigger budget; accepting 162,587 and SAYING SO is the honest
+                         # option, and the stage logs it loudly either way.
+                         *(["--allow-small-pool"] if allow_small_pool else []),
                          # The pool is sampled from the trained agent, which is what
                          # `al.pool_size` has always claimed. Passing only --rl-csv fed
                          # Stage 8 the top-100 replay buffer, so the funnel was starved by
@@ -263,6 +278,47 @@ def stage_is_current(state: dict, name: str, version: str, fp: str,
     return True, "current"
 
 
+def input_versions(plan, state, stage, ctx) -> dict:
+    """Which dataset version each artifact this stage CONSUMES was built for.
+
+    THE PROVENANCE HOLE THIS CLOSES. `state[stage]` records the version and dataset
+    fingerprint of the table the stage was *invoked* against -- not of the artifacts it
+    read. On the v4 campaign that produced a run record which is, read literally, false:
+
+        "rl":    {"version": "v3", "dataset_sha256": "76ab324c..."}   <- the label
+        "ens":   {"version": "v4", "dataset_sha256": "8fba70eb..."}   <- the critic weights
+        "critic","oof","admet","calibrate","selectivity","compare": all v4
+
+    `rl` and `cycle` were launched with `--version v3`, so they loaded the v3 table, but
+    the reward they optimised came from `{proc}/ensemble`, `{proc}/calibrator.pkl`,
+    `{proc}/ad.pkl` and `{proc}/admet_bundles.pt`, every one of which had been retrained
+    on v4 four days earlier. Those paths carry no version in their names, so nothing
+    collided and nothing warned. Every candidate set from that campaign is stamped v3 and
+    was scored by a v4 critic.
+
+    `stage_is_current` cannot catch it: by mtime the v4 artifacts are OLDER than the rl
+    run that consumed them, so the stage is legitimately "current". The disagreement is
+    between the stage's own label and its inputs' labels, which is what this reports.
+
+    Mixing is not always wrong -- `prior`, `store` and `pretrain` are shipped pre-built
+    against v3 on purpose -- so this records and warns rather than refusing, and
+    `--strict-provenance` turns it into a hard stop for a run whose numbers get published.
+    """
+    producer = {}
+    for st in plan:
+        for m in st.makes:
+            producer[str(expand(m, ctx))] = st.name
+    out = {}
+    for n in stage.needs:
+        path = str(expand(n, ctx))
+        who = producer.get(path)
+        if who and who in state:
+            v = state[who].get("version")
+            if v:
+                out[path] = {"stage": who, "version": v}
+    return out
+
+
 def artifact_ok(p: Path) -> bool:
     """Present and non-trivial. A directory must contain something; a file must be non-empty.
 
@@ -305,6 +361,16 @@ def main(argv=None) -> int:
     ap.add_argument("--assume-current", action="store_true",
                     help="adopt existing outputs whose provenance does not match this "
                          "version/dataset instead of rebuilding them")
+    ap.add_argument("--allow-small-pool", action="store_true",
+                    help="let Stage 8 proceed when the agent cannot supply al.pool_size "
+                         "unique molecules. Every downstream survival rate is then over "
+                         "the pool actually sampled, not over al.pool_size -- needed for "
+                         "a collapsed agent such as ahc, and reported in the cycle log")
+    ap.add_argument("--strict-provenance", action="store_true",
+                    help="refuse to run a stage whose INPUT artifacts were built for a "
+                         "different dataset version. Off by default because `prior`, "
+                         "`store` and `pretrain` ship pre-built against v3 on purpose; "
+                         "turn it on for a run whose numbers get published")
     ap.add_argument("--plan", action="store_true", help="print the plan and exit")
     # --- Cycle-03 stage parameters ---------------------------------------------------
     ap.add_argument("--zoo-tag", default="all",
@@ -331,6 +397,7 @@ def main(argv=None) -> int:
 
     fp = dataset_fingerprint(proc, a.version)
     plan = build_plan(a.version, a.device, a.cycle, a.skip_retro,
+                      allow_small_pool=a.allow_small_pool,
                       zoo_tag=a.zoo_tag, zoo_repeats=a.zoo_repeats,
                       rl_algo=a.rl_algo, stack_metric=a.stack_metric,
                       sample_seed=a.sample_seed)
@@ -435,6 +502,22 @@ def main(argv=None) -> int:
             state_p.write_text(json.dumps(state, indent=2))
             continue
 
+        inputs = input_versions(plan, state, s, ctx)
+        mixed = {k: v for k, v in inputs.items() if v["version"] != a.version}
+        if mixed:
+            lines = "\n    ".join(
+                f"{v['version']}  {k}  (built by stage {v['stage']!r})"
+                for k, v in sorted(mixed.items(), key=lambda kv: kv[1]["version"]))
+            msg = (f"{tag} MIXED PROVENANCE - running against {a.version}, but these "
+                   f"inputs were built for another version:\n    " + lines)
+            if a.strict_provenance:
+                raise SystemExit(msg + f"\n{tag} --strict-provenance given; refusing. "
+                                 f"Rebuild the inputs for {a.version}, or drop the flag "
+                                 f"and accept a mixed run record.")
+            print(msg, flush=True)
+            print(f"{tag}   recorded in state.json as `input_versions`. Do NOT describe "
+                  f"this stage's outputs as pure {a.version}.", flush=True)
+
         missing = [str(expand(n, ctx)) for n in s.needs if not artifact_ok(expand(n, ctx))]
         if missing:
             msg = f"{tag} BLOCKED - missing input(s):\n    " + "\n    ".join(missing)
@@ -496,6 +579,11 @@ def main(argv=None) -> int:
                 state[s.name] = {"version": a.version, "dataset_sha256": cur_fp,
                                  "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                  "seconds": round(dt, 1)}
+                if inputs:
+                    state[s.name]["input_versions"] = inputs
+                if mixed:
+                    state[s.name]["mixed_provenance"] = sorted(
+                        {v["version"] for v in mixed.values()} | {a.version})
         else:
             print(f"{tag} FAILED after {dt/60:.1f} min (exit {rc})")
             if absent:

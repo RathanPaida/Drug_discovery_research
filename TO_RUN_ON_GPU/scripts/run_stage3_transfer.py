@@ -76,9 +76,47 @@ def main():
                                           loss_mode="nll" if spec["l2sp"] else "huber")
                 kmap = {u: i for i, u in enumerate(st["ids"])}
                 mu, _ = predict(model, _mk(te, kmap, ds), a.device)
-                rows.append({"ablation": aid, "seed": seed, **full_report(te.pact.values, mu)}); print(rows[-1])
+                rep = full_report(te.pact.values, mu)
+                # BIAS, REPORTED SEPARATELY FROM ERROR. An arm whose predictions are
+                # merely SHIFTED is not a weak arm, it is a broken one, and RMSE alone
+                # cannot tell the two apart. A1 on the v3 run reported rmse 5.03 / mae
+                # 5.00 -- equal to three decimal places, the signature of a constant
+                # offset -- while its Pearson stayed at 0.37, i.e. it RANKED as well as
+                # the arms around it and was simply ~5 log units low. It was published in
+                # stage3_ablation.csv as though SSL-without-kinome destroys transfer.
+                #
+                # A1 is the only rung that pairs a PRETRAINED encoder with a RANDOM head
+                # and no linear probe: `finetune_tnk1` runs phase 1 (head alone) only when
+                # `three_phase=True`, which A1 does not set. `tnk1.transfer.finetune`'s own
+                # `ft_lp_ft` docstring names that failure -- "a RANDOM head distorts the
+                # pretrained features, because early gradients are" large -- and Huber's
+                # bounded gradient then cannot carry the head's bias 5 log units at
+                # lr 1e-4. So the number measures the recipe, not the representation.
+                resid = np.asarray(mu, float) - np.asarray(te.pact.values, float)
+                rep["bias"] = float(resid.mean())
+                rep["resid_sd"] = float(resid.std())
+                # |bias| above one log unit, and dominating the scatter, means the arm is
+                # mis-calibrated rather than inaccurate. Flagged, not silently averaged.
+                rep["offset_suspect"] = bool(abs(rep["bias"]) > 1.0
+                                             and abs(rep["bias"]) > 2.0 * rep["resid_sd"])
+                if rep["offset_suspect"]:
+                    print(f"  [ablate] {aid} seed {seed}: CONSTANT OFFSET of "
+                          f"{rep['bias']:+.2f} log units (scatter {rep['resid_sd']:.2f}, "
+                          f"pearson {rep['pearson']:+.2f}). This arm's rmse/mae measure a "
+                          f"shift, not transfer quality -- do not report it as a transfer "
+                          f"result.", flush=True)
+                rows.append({"ablation": aid, "seed": seed, **rep}); print(rows[-1])
         res = pd.DataFrame(rows); res.to_csv(C.runs / "stage3_ablation_raw.csv", index=False)
-        agg = res.groupby("ablation")[["rmse", "mae", "spearman", "pearson"]].agg(["mean", "std"]); agg.to_csv(C.runs / "stage3_ablation.csv"); print(agg)
+        agg = res.groupby("ablation")[["rmse", "mae", "spearman", "pearson", "bias", "resid_sd"]].agg(["mean", "std"])
+        agg[("offset_suspect", "any")] = res.groupby("ablation")["offset_suspect"].any()
+        agg.to_csv(C.runs / "stage3_ablation.csv"); print(agg)
+        flagged = sorted(res.loc[res.offset_suspect, "ablation"].unique())
+        if flagged:
+            print("")
+            print(f"[ablate] ARMS WITH A CONSTANT OFFSET: {', '.join(flagged)}. Their "
+                  f"rmse and mae are shifts, not transfer quality. See the note in this "
+                  f"script; the likely cause is a pretrained encoder fine-tuned with a "
+                  f"random head and no linear-probe phase.", flush=True)
 
 
 if __name__ == "__main__":

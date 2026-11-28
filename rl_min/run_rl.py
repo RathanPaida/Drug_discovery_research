@@ -102,11 +102,30 @@ def build_pipeline_scorer(config, version, device, calibrate_n=None, cache="step
 
     from tnk1.zoo.deployment import load_predictor
     ens = load_predictor(C)
-    cal = pickle.loads((proc / ("selected_calibrator.pkl" if C.cfg.get("critic", {}).get("backend") == "selected" else "calibrator.pkl")).read_bytes())
-    ad = pickle.loads((proc / ("selected_ad.pkl" if C.cfg.get("critic", {}).get("backend") == "selected" else "ad.pkl")).read_bytes())
+    backend = C.cfg.get("critic", {}).get("backend", "ensemble")
+    # Which critic produced r_pot and r_sel is the single most consequential fact about an
+    # RL run -- the v3/v4 campaigns optimised against the weakest TNK1 model in the repo
+    # (Spearman 0.446 vs a random forest's 0.689) and nothing in their meta.json said so.
+    # Stamped onto the scorer here, read into meta.json by `main`.
+    critic_id = backend
+    if backend == "zoo":
+        critic_id = f"zoo:{C.cfg['critic'].get('zoo_model', 'rf')}"
+    elif backend == "zoo_stack":
+        critic_id = "zoo_stack:" + "+".join(C.cfg["critic"].get("zoo_models", []))
+    if backend in ("zoo", "zoo_stack"):
+        # `calibrator.pkl` and `ad.pkl` were fitted on the DEEP ENSEMBLE's sigma. Reusing
+        # them for a zoo critic maps one model's uncertainty through another's calibration,
+        # so the calibrated interval is not the zoo model's own. Said out loud rather than
+        # left for a reader to discover, and recorded in meta.json.
+        print(f"[critic] {critic_id}: reusing the ensemble's calibrator and AD. Treat "
+              f"sigma as uncalibrated for this backend.", flush=True)
+    cal = pickle.loads((proc / ("selected_calibrator.pkl" if backend == "selected" else "calibrator.pkl")).read_bytes())
+    ad = pickle.loads((proc / ("selected_ad.pkl" if backend == "selected" else "ad.pkl")).read_bytes())
     bundles = torch.load(proc / "admet_bundles.pt", weights_only=False, map_location=device)
     ref = lambda smi, e: (e.latent(smi), morgan_count(smi))
     scorer = Scorer(C.cfg, ens, cal, ad, ref, bundles, C.desc_scaler(), device)
+    scorer.critic_id = critic_id
+    scorer.critic_calibrated = backend not in ("zoo", "zoo_stack")
     n_cal = calibrate_n if calibrate_n is not None else C.cfg["rl"].get("calibrate_n", 10000)
     return PipelineScorer(scorer, cache=cache), scorer, C, n_cal
 
@@ -205,6 +224,8 @@ def main(argv=None) -> int:
         meta["motif"] = a.motif
         print(f"[scorer] standalone (QED x MW-window x motif {a.motif!r}) -- "
               f"validates the optimiser, NOT pharmacology")
+        meta["critic"] = "none (standalone scorer)"
+        meta["critic_calibrated"] = False
     else:
         cache = None if a.cache == "off" else a.cache
         scorer, raw, C, n_cal = build_pipeline_scorer(
@@ -212,6 +233,8 @@ def main(argv=None) -> int:
         baseline_scorer = scorer.static()
         meta["components"] = list(raw.components)
         meta["weights"] = dict(raw._weights())
+        meta["critic"] = getattr(raw, "critic_id", "ensemble")
+        meta["critic_calibrated"] = bool(getattr(raw, "critic_calibrated", True))
         print(f"[scorer] pipeline: components={raw.components}")
 
         # Calibrate the potency/selectivity sigmoid centres on the PRIOR's own output.

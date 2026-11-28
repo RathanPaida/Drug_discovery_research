@@ -149,14 +149,32 @@ def clip_fraction(ratio, clip=0.2):
     return float(np.mean((r < 1 - clip) | (r > 1 + clip))) if len(r) else 0.0
 
 
-def approx_kl(logp_new, logp_old):
+#: Largest log-ratio handed to `exp` in a k3 estimator. exp(30) ~ 1e13, already far
+#: outside anything a trust region tolerates, and clamping there keeps a diverged run
+#: producing a finite, comparable diagnostic instead of `inf` or a float overflow
+#: warning. It is a guard on the REPORTED number, not a substitute for passing
+#: `n_tokens`: a run that reaches the clamp has already left the trust region.
+K3_MAX_D = 30.0
+
+
+def approx_kl(logp_new, logp_old, n_tokens=None):
     """The k3 estimator of KL(old || new): E[exp(d) - 1 - d], d = logp_new - logp_old.
 
     Schulman's unbiased, always-non-negative estimator. The naive `mean(logp_old -
     logp_new)` can come out negative on a finite sample, which makes an early-stopping
     rule keyed on it fire at the wrong time.
+
+    PASS `n_tokens` WHENEVER THE LOG-PROBABILITIES ARE SEQUENCE SUMS. The estimator
+    exponentiates d, so it is only meaningful when d is on the per-token scale it was
+    derived for -- a few hundredths of a nat. `SmilesRNN.nll` sums over tokens, so a
+    caller that hands those sums straight in is exponentiating tens of nats: the v3
+    campaign logged a median `approx_kl` of 214 for rloo and a maximum of 3.4e15, which
+    is not a KL but an overflow. Dividing d by the token count first restores the scale.
     """
     d = np.asarray(logp_new, float) - np.asarray(logp_old, float)
+    if n_tokens is not None:
+        d = d / np.maximum(np.asarray(n_tokens, float), 1.0)
+    d = np.clip(d, -K3_MAX_D, K3_MAX_D)
     return float(np.mean(np.exp(d) - 1 - d))
 
 

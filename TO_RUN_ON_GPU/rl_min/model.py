@@ -49,6 +49,28 @@ class SmilesRNN(nn.Module):
         mask = (tgt != self.pad_id).float()
         return -(tok_lp * mask).sum(1)
 
+    def token_logp(self, seqs: torch.Tensor):
+        """Per-TOKEN log-probabilities and their padding mask: `(tok_lp, mask)`, both (B, T-1).
+
+        `nll` above sums these, which is right for DAP's augmented likelihood but wrong
+        for anything that exponentiates a difference of log-probabilities. A PPO ratio
+        `exp(logP_new - logP_old)` and the k3 KL estimator `exp(d) - 1 - d` are both
+        defined on PER-TOKEN quantities: d is then a few hundredths of a nat. Fed the
+        token SUM instead, d is tens of nats, and `exp(d)` overflows -- the v3 campaign
+        logged a median ratio of 24.7 where PPO expects ~1.0 and a median KL of 42.6
+        where it expects ~0.01, so the clipping band [0.8, 1.2] was saturated on
+        essentially every step and the KL penalty supplied 85-100% of the loss.
+
+        Returning the token matrix lets a caller form those quantities at the scale they
+        were derived for. `(tok_lp * mask).sum(1)` reproduces `-nll(seqs)` exactly.
+        """
+        inp, tgt = seqs[:, :-1], seqs[:, 1:]
+        logits, _ = self(inp)
+        lp = F.log_softmax(logits, dim=-1)
+        tok_lp = lp.gather(2, tgt.unsqueeze(2)).squeeze(2)
+        mask = (tgt != self.pad_id).float()
+        return tok_lp * mask, mask
+
     # ------------------------------------------------------------------ sampling
     @torch.no_grad()
     def sample_with(self, vocab: Vocabulary, n: int, max_len: int = 128, device="cpu",

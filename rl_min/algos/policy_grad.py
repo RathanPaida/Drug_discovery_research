@@ -49,7 +49,8 @@ import time
 import numpy as np
 import torch
 
-from .common import approx_kl, center, clip_fraction, leave_one_out_baseline, standardize
+from .common import (K3_MAX_D, approx_kl, center, clip_fraction,
+                     leave_one_out_baseline, standardize)
 
 
 def _advantages(score, mode):
@@ -116,26 +117,62 @@ def train_policy_gradient(prior, agent, vocab, scorer, cfg, device="cpu", log_ev
         # The sampling policy's log-probabilities, frozen. PPO's ratio is defined against
         # these, so they must be captured BEFORE the first inner epoch -- recomputing them
         # each epoch would make every ratio exactly 1 and silently disable the clipping.
+        #
+        # PER TOKEN, not per sequence. `SmilesRNN.nll` sums over tokens, which is correct
+        # for DAP's augmented likelihood but wrong for every quantity below, because both
+        # the PPO ratio and the k3 KL estimator EXPONENTIATE a difference of
+        # log-probabilities. On the per-token scale that difference is a few hundredths of
+        # a nat; on the sequence scale it is tens of nats. The v3 campaign ran the whole
+        # policy-gradient family on sequence sums and the arithmetic duly collapsed:
+        #
+        #     median ratio_mean  24.7 (drgrpo), 9.6 (ppo)      -- PPO expects ~1.0
+        #     median kl          42.6 (drgrpo), 66.9 (rloo)    -- expects ~0.01
+        #     max kl             2.6e11 (rloo)                 -- exp(26 nats)
+        #     kl_coef * kl       85-100% of the loss on every step with |loss| > 100
+        #
+        # so the clip band [1-clip, 1+clip] was saturated on essentially every step and
+        # the objective being descended was the overflow, not the reward. drgrpo, rloo and
+        # grpo all finished at or below their prior baseline.
         agent.train()
         with torch.no_grad():
-            logp_old = -agent.nll(seqs)
-            prior_logp = -prior.nll(seqs)
+            tok_old, mask = agent.token_logp(seqs)
+            tok_prior, _ = prior.token_logp(seqs)
+        n_tok = mask.sum(1).clamp_min(1.0)                  # real tokens per sequence
+        n_tok_total = mask.sum().clamp_min(1.0)
+        logp_old = tok_old.sum(1)                            # == -agent.nll(seqs)
+        prior_logp = tok_prior.sum(1)                        # == -prior.nll(seqs)
 
         last = {}
         for ep in range(max(1, epochs)):
-            logp = -agent.nll(seqs)
+            tok_lp, _ = agent.token_logp(seqs)
+            logp = tok_lp.sum(1)
             if use_clip:
-                ratio = torch.exp(logp - logp_old)
-                surr = torch.minimum(ratio * A,
-                                     torch.clamp(ratio, 1 - clip, 1 + clip) * A)
-                pg_loss = -surr.mean()
+                # Per-token ratio, clipped per token. The sequence advantage is shared by
+                # every token of that sequence -- there is one terminal reward and no
+                # per-token credit to assign -- which is exactly how PPO and GRPO are
+                # defined for a sequence policy.
+                ratio_tok = torch.exp((tok_lp - tok_old).clamp(-K3_MAX_D, K3_MAX_D))
+                Atok = A.unsqueeze(1)
+                surr = torch.minimum(ratio_tok * Atok,
+                                     torch.clamp(ratio_tok, 1 - clip, 1 + clip) * Atok)
+                # SUM over tokens, mean over the batch. Summing keeps the loss on the same
+                # sequence scale as DAP and as the rloo branch below, so the configured
+                # `rl.lr` stays calibrated and the only thing this fix changes is the
+                # scale at which the ratio is formed and clipped. It also happens to be
+                # Dr. GRPO's prescription: no per-response length normalisation.
+                pg_loss = -((surr * mask).sum(1)).mean()
+                ratio_report = ((ratio_tok * mask).sum() / n_tok_total)
             else:
-                ratio = torch.ones_like(logp)
+                # REINFORCE / RLOO: A_i * log P(x_i) on the SEQUENCE log-probability is the
+                # score-function estimator and was never the broken part -- its pg_loss
+                # stayed in [-0.9, 0.9] for all 1000 steps. Left exactly as it was.
+                ratio_report = torch.ones((), device=device)
                 pg_loss = -(A * logp).mean()
-            # KL(agent || prior) on the sampled sequences, as a penalty rather than a
-            # constraint. Non-negative by construction via the k3 estimator's torch form.
-            d = prior_logp - logp
-            kl = (torch.exp(d) - 1 - d).mean()
+            # KL(agent || prior) as a penalty rather than a constraint, via Schulman's k3
+            # estimator -- non-negative by construction. Per token, then averaged over the
+            # real tokens in the batch, which is the scale the estimator is derived for.
+            d = ((tok_prior - tok_lp) * mask).clamp(-K3_MAX_D, K3_MAX_D)
+            kl = ((torch.exp(d) - 1 - d) * mask).sum() / n_tok_total
             loss = pg_loss + kl_coef * kl
 
             opt.zero_grad(set_to_none=True)
@@ -144,13 +181,17 @@ def train_policy_gradient(prior, agent, vocab, scorer, cfg, device="cpu", log_ev
             opt.step()
             last = {"pg_loss": float(pg_loss.item()), "kl": float(kl.item()),
                     "loss": float(loss.item()),
-                    "ratio_mean": float(ratio.mean().item()),
+                    "ratio_mean": float(ratio_report.item()),
                     "epoch": ep}
 
         with torch.no_grad():
-            logp_new = (-agent.nll(seqs)).cpu().numpy()
-        kl_hat = approx_kl(logp_new, logp_old.cpu().numpy())
-        cf = clip_fraction(np.exp(logp_new - logp_old.cpu().numpy()), clip) if use_clip else 0.0
+            tok_new, _ = agent.token_logp(seqs)
+            logp_new = tok_new.sum(1).cpu().numpy()
+        nt = n_tok.cpu().numpy()
+        lo = logp_old.cpu().numpy()
+        kl_hat = approx_kl(logp_new, lo, n_tokens=nt)
+        cf = (clip_fraction(np.exp(np.clip((logp_new - lo) / nt, -K3_MAX_D, K3_MAX_D)), clip)
+              if use_clip else 0.0)
 
         # Adaptive KL coefficient (Schulman et al.'s dual-descent variant). Off unless a
         # target is given: a fixed coefficient is one fewer moving part, and a target is
@@ -177,6 +218,7 @@ def train_policy_gradient(prior, agent, vocab, scorer, cfg, device="cpu", log_ev
              "n_scaffolds": len({s_ for s_ in scaffolds if s_}),
              "prior_nll": float((-prior_logp).mean().item()),
              "agent_nll": float(-logp_new.mean()),
+             "tokens_per_seq": float(nt.mean()),
              "replay_best": float(max(replay.scores)) if replay.scores else 0.0,
              "elapsed_s": time.time() - t0}
         history.append(m)
