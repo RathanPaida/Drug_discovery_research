@@ -142,18 +142,58 @@ def rl_table(runs: Path, tail: int = 20) -> pd.DataFrame | None:
              "minutes": float(H.elapsed_s.max() / 60) if "elapsed_s" in H else np.nan}
         if base.get("score_mean"):
             r["reward_vs_prior"] = r["score_mean_last"] / base["score_mean"]
-        # The audit pass rate, if Stage 8 has been run against this agent's pool.
-        for cyc in sorted(runs.glob("cycle_*")):
-            pre = cyc / "candidates_pre_docking.csv"
-            if pre.exists():
-                try:
-                    n = len(pd.read_csv(pre))
-                    r["cycle_candidates"] = n
-                except Exception:
-                    pass
-                break
+        # The audit pass rate, if Stage 8 has been run against THIS agent's pool.
+        #
+        # This loop used to walk sorted(cycle_*) and `break` on the first directory that
+        # held a candidates CSV -- which sorts to cycle_02, a header-only file from the v3
+        # run -- and assign its row count to whatever RL run was being described. Every
+        # objective therefore reported `cycle_candidates = 0` on 2026-11-29 while
+        # cycle_11 and cycle_12 held 1500 candidates each, and the table's own instruction
+        # to "rank these runs by cycle_candidates" ranked them all equal at zero.
+        #
+        # A cycle directory now records the agent it sampled (funnel.json, written by
+        # run_stage8_cycle.py), so the match is by identity instead of by sort order. No
+        # funnel.json means no number: an unmeasured funnel must not look like an empty one.
+        r.update(_cycle_for_agent(runs, d))
         rows.append(r)
     return pd.DataFrame(rows) if rows else None
+
+
+def _cycle_for_agent(runs: Path, run_dir: Path) -> dict:
+    """Stage-8 funnel figures for the cycle that sampled `run_dir`'s agent, if any.
+
+    Matched on the agent path recorded in `runs/cycle_*/funnel.json`. Cycles run before
+    that file existed (cycle_02 .. cycle_17) can be backfilled by hand from the job logs;
+    where they have not been, the columns stay absent rather than wrong.
+    """
+    out: dict = {}
+    for cyc in sorted(runs.glob("cycle_*")):
+        f = cyc / "funnel.json"
+        if not f.is_file():
+            continue
+        try:
+            F = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        agent = str(F.get("agent", ""))
+        if not agent or Path(agent).parent.name != run_dir.name:
+            continue
+        out["cycle"] = cyc.name
+        if F.get("final") is not None:
+            out["cycle_candidates"] = F["final"]
+        if F.get("audit_pass_rate") is not None:
+            out["audit_pass"] = F["audit_pass_rate"]
+        a = F.get("audit") or {}
+        if a.get("frac_ensemble_above_gp") is not None:
+            out["ens_above_gp"] = a["frac_ensemble_above_gp"]
+        if a.get("signed_gap_median") is not None:
+            out["gap_med"] = a["signed_gap_median"]
+        if a.get("reward_gap_pearson") is not None:
+            out["R_vs_gap"] = a["reward_gap_pearson"]
+        if F.get("pool_realised") is not None and F.get("pool_want"):
+            out["pool_frac"] = round(F["pool_realised"] / F["pool_want"], 3)
+        break
+    return out
 
 
 def main(argv=None) -> int:
@@ -235,6 +275,13 @@ def main(argv=None) -> int:
               "produced ZERO\n   candidates: all 89 were rejected on a 1.8-log "
               "ensemble-vs-GP optimism gap.\n   Rank these runs by `cycle_candidates` once "
               "Stage 8 has run against each agent.")
+        print("   `ens_above_gp` is the fraction of audited molecules on which the deep "
+              "ensemble reads\n   HIGHER than the independent GP, `gap_med` the median "
+              "signed gap in log units, and\n   `R_vs_gap` the correlation between reward "
+              "and |gap|. The objectives that learned on\n   2026-11-29 sat at 0.99 / "
+              "+0.8 / +0.3..+0.6; the ones that did not were ~0.5 / 0.0 / ~0.\n   A blank "
+              "column means Stage 8 has not run against that agent since funnel.json "
+              "existed.")
 
     if a.json:
         p = runs / "sweep_comparison.json"

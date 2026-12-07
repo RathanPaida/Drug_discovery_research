@@ -1,0 +1,24 @@
+{
+  "source": "data\\raw\\kinome_raw_union.parquet",
+  "attrition": {
+    "rows_in": 617200,
+    "dropped_exact_duplicate_rows": 783,
+    "dropped_empty_required_field": 0,
+    "dropped_nonpositive_value": 0,
+    "dropped_inconvertible_units": 786,
+    "unique_smiles_in": 269694,
+    "unique_smiles_kept": 268082,
+    "dropped_failed_standardization": 3056,
+    "dropped_left_censored": 56888,
+    "dropped_pact_out_of_range": 0,
+    "rows_after_aggregation": 428833
+  },
+  "rows": 428833,
+  "compounds": 220360,
+  "kinases": 459,
+  "aggregation_key": [
+    "inchikey_block1",
+    "uniprot_id",
+    "standard_type"
+  ]
+}

@@ -236,7 +236,35 @@ def main():
                   f"not a sample from the generator's current distribution.")
             pool = pool_from_reinvent(a.rl_csv).sample(frac=1.0, random_state=seed)
         require_pool_size(len(pool), want, a.allow_small_pool)
+        pool_realised = len(pool)
         pool = pool.iloc[:want]
+        # DURABLE FUNNEL RECORD, next to the candidates it describes.
+        #
+        # The counts below are printed, and run_pipeline.py used to point every cycle at
+        # one runs/pipeline/cycle.log, so the next algorithm's run truncated the previous
+        # one's funnel. cycle_11..cycle_15 are the result: 1500 rows each (the
+        # al.pareto_keep cap, so the true survivor count is not even known) with no
+        # recoverable record of which agent produced them, how big the pool really was --
+        # ahc needed --allow-small-pool, so its survival rates are over an unknown number
+        # -- or what fraction the cross-architecture audit rejected.
+        #
+        # scripts/compare_sweeps.py wanted exactly this and had no source for it: it
+        # globbed cycle_* dirs and `break`ed on the first one holding a CSV, which sorts to
+        # cycle_02 (header only), so it printed `cycle_candidates = 0` for all eight
+        # objectives regardless of what they produced.
+        import json as _json
+        F = {"cycle": a.cycle, "version": a.version, "agent": str(agent_p),
+             "rl_csv": a.rl_csv, "sample_seed": seed, "pool_want": want,
+             "pool_realised": pool_realised,
+             "allow_small_pool": bool(a.allow_small_pool),
+             "audit_tol": float(al["audit_tol"]), "pareto_keep": int(al["pareto_keep"]),
+             "skip_retro": bool(a.skip_retro)}
+
+        def _funnel(**kw):
+            F.update(kw)
+            (cyc / "funnel.json").write_text(_json.dumps(F, indent=2, default=str))
+
+        _funnel()
         # FUNNEL COUNTS. Every step below throws molecules away, and until now none of
         # them said how many. A stage that ran for four hours and produced nothing was
         # indistinguishable, from the log, from a stage that was still working -- the
@@ -248,8 +276,10 @@ def main():
               flush=True)
         P = pd.DataFrame(rows).drop_duplicates("inchikey_block1")
         print(f"[stage8] funnel: {len(P):,} unique by InChIKey block", flush=True)
+        _funnel(standardized=len(rows), unique_by_inchikey=len(P))
         P = P[~P.inchikey_block1.isin(set(C.df.inchikey_block1))].reset_index(drop=True)      # vs ChEMBL + in-house
         print(f"[stage8] funnel: {len(P):,} novel vs ChEMBL + in-house", flush=True)
+        _funnel(novel_vs_measured=len(P))
         import json
         centres = C.runs / "reward_centres.json"
         if centres.exists():
@@ -261,9 +291,11 @@ def main():
         P = P[(P.R > 0) & tpp_mask].reset_index(drop=True)                                                 # I_hard(x) = 1
         print(f"[stage8] funnel: {len(P):,} passed the hard gate (R > 0 and TPP)",
               flush=True)
+        _funnel(hard_gate=len(P))
         if P.empty:
             P.to_csv(cyc / "candidates_pre_docking.csv", index=False)
             P[["smiles"]].assign(docking_ok="").to_csv(cyc / "docking_request.csv", index=False)
+            _funnel(final=0, stopped_at="hard_gate")
             print("No candidate passed strict profile filters")
             return
         # cross-architecture audit: D-MPNN ensemble vs Tanimoto GP
@@ -274,12 +306,49 @@ def main():
         # Batched inside TanimotoGP.predict: an ExactGP builds the full joint posterior
         # over whatever it is given, so one pass over ~117k candidates asked for a
         # 117,000^2 covariance block and died with "Tried to allocate 51.29 GiB".
-        P["mu_gp"] = gp.predict(morgan_count(P.smiles)); P = P[(P.mu - P.mu_gp).abs() <= al["audit_tol"]].reset_index(drop=True)
+        P["mu_gp"] = gp.predict(morgan_count(P.smiles))
+        # THE OPTIMISM STATISTIC, recorded before the gate throws the evidence away.
+        #
+        # |mu - mu_gp| <= audit_tol is a pass/fail test, and pass/fail is not what the two
+        # models disagreeing tells you. On the 2026-11-29 campaign the two objectives that
+        # LEARNED (augmem, ahc) put the deep ensemble above the independent GP on 98.7% and
+        # 99.5% of their survivors, median +0.79 and +0.82 log units, with reward
+        # correlated to the size of that excess (Pearson +0.62 / +0.32) and the top 40 by
+        # reward sitting at a median gap of 0.90 against a tolerance of 1.0. The three that
+        # did NOT learn were symmetric (32-52% above, correlation ~0), which is what rules
+        # out a global calibration offset between the two models and leaves "the agent
+        # found where the critic is wrong, upward". None of it was recoverable afterwards,
+        # because only the survivors are written out and the gate is one-sided in effect
+        # but two-sided in form.
+        _signed = (P.mu - P.mu_gp)
+        _gap = _signed.abs()
+        _audit = {
+            # Over the molecules ENTERING the audit, not the survivors. A backfilled
+            # funnel.json can only report the survivors, and the two populations differ by
+            # exactly the thing the gate removed, so each record says which it is.
+            "computed_over": "all audited molecules (pre-gate)",
+            "audited": int(len(P)),
+            "frac_ensemble_above_gp": round(float((_signed > 0).mean()), 4),
+            "signed_gap_median": round(float(_signed.median()), 4),
+            "gap_median": round(float(_gap.median()), 4),
+            "gap_p90": round(float(_gap.quantile(0.9)), 4),
+            "reward_gap_pearson": (round(float(P.R.corr(_gap)), 4)
+                                   if len(P) > 2 and P.R.std() > 0 else None),
+        }
+        P = P[_gap <= al["audit_tol"]].reset_index(drop=True)
         print(f"[stage8] funnel: {len(P):,} agreed with the GP within "
               f"{al['audit_tol']} log units", flush=True)
+        print(f"[stage8] optimism: ensemble above GP on "
+              f"{_audit['frac_ensemble_above_gp']:.1%} of audited molecules, median "
+              f"{_audit['signed_gap_median']:+.3f} log units, reward-vs-gap Pearson "
+              f"{_audit['reward_gap_pearson']}", flush=True)
+        _funnel(audit=_audit, audit_passed=len(P),
+                audit_pass_rate=(round(len(P) / _audit["audited"], 4)
+                                 if _audit["audited"] else None))
         if P.empty:
             P.to_csv(cyc / "candidates_pre_docking.csv", index=False)
             P[["smiles"]].assign(docking_ok="").to_csv(cyc / "docking_request.csv", index=False)
+            _funnel(final=0, stopped_at="audit")
             print("No candidate passed independent-model agreement")
             return
         objs = np.c_[P.mu - P.sigma_epi, P.mu_sel - P.sigma_sel, P.adme, P.ad, P.sa, P.safety]
@@ -294,6 +363,8 @@ def main():
             P = P.merge(rs[["smiles", "retro_ok", "state_score", "n_steps", "routes_json", "route_method", "stock_name"]], on="smiles"); P = P[P.retro_ok]
         P.to_csv(cyc / "candidates_pre_docking.csv", index=False)
         P[["smiles"]].assign(docking_ok="").to_csv(cyc / "docking_request.csv", index=False)
+        _funnel(final=len(P), hit_pareto_cap=bool(len(P) >= int(al["pareto_keep"])),
+                stopped_at=None)
         print(f"{len(P)} retro-feasible candidates -> send {cyc/'docking_request.csv'} to Team B (docking: hinge H-bond, no clash)")
 
     elif a.cmd == "select":

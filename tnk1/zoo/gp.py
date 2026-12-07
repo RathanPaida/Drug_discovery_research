@@ -139,6 +139,7 @@ class SkGP:
         self.nu = nu
         self.random_state = random_state
         self.m_ = None
+        self.alpha_used_ = None
 
     def _build_kernel(self):
         from sklearn.gaussian_process.kernels import (ConstantKernel, Matern, RBF,
@@ -162,13 +163,43 @@ class SkGP:
         raise ValueError(f"unknown kernel {self.kernel_name!r}")
 
     def fit(self, X, y):
+        """Fit, escalating the diagonal jitter if the Gram matrix is not factorisable.
+
+        `gp_minmax_rbf` -- the only summed kernel in the zoo -- raised
+        `LinAlgError: ... 13-th leading minor of the array is not positive definite` on
+        ALL 50 folds of the v4 sweep and is absent from stage2b_zoo_summary.csv, so the
+        "26 model" comparison in the campaign plan was decided by 25. Summing MinMax over
+        ECFP counts with an RBF over 200 scaled descriptors puts two differently
+        conditioned blocks into one Gram matrix, and alpha=1e-6 is not enough diagonal for
+        the Cholesky. sklearn's own remedy, named in the text of that exception, is to
+        raise alpha -- so raise it, in steps, and say what it took. A GP fitted at 1e-4 is
+        still a GP; a GP that raised is not a model at all, and a silently missing row is
+        indistinguishable from a model that was never asked for.
+
+        `alpha_used_` records the value that worked, so a row fitted at looser jitter can
+        be read as such rather than compared as though it were the same estimator.
+        """
         from sklearn.gaussian_process import GaussianProcessRegressor
-        self.m_ = GaussianProcessRegressor(
-            kernel=self._build_kernel(), alpha=self.alpha,
-            normalize_y=self.normalize_y, n_restarts_optimizer=self.n_restarts,
-            random_state=self.random_state)
-        self.m_.fit(np.asarray(X, float), np.asarray(y, float))
-        return self
+        X = np.asarray(X, float)
+        y = np.asarray(y, float)
+        ladder = [self.alpha] + [a for a in (1e-5, 1e-4, 1e-3, 1e-2) if a > self.alpha]
+        last = None
+        for alpha in ladder:
+            m = GaussianProcessRegressor(
+                kernel=self._build_kernel(), alpha=alpha,
+                normalize_y=self.normalize_y, n_restarts_optimizer=self.n_restarts,
+                random_state=self.random_state)
+            try:
+                m.fit(X, y)
+            except np.linalg.LinAlgError as e:
+                last = e
+                continue
+            if alpha != self.alpha:
+                print(f"[zoo] {self.kernel_name}: Cholesky failed at alpha={self.alpha:g}; "
+                      f"refitted at alpha={alpha:g}", flush=True)
+            self.m_, self.alpha_used_ = m, alpha
+            return self
+        raise last
 
     def predict(self, X, return_std=False):
         out = self.m_.predict(np.asarray(X, float), return_std=return_std)

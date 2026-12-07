@@ -58,6 +58,42 @@ class Stage:
     # kinases.csv plus ESM-2. Without this they were reported STALE after every Stage-1
     # rebuild and would be retrained for hours to produce the same bytes.
     version_independent: bool = False
+    # PROVENANCE KEY, for a stage that runs once per VARIANT rather than once per pipeline.
+    #
+    # `rl` runs once per RL objective and `cycle` once per cycle index, but both recorded
+    # themselves in state.json under the bare stage name, so `state["rl"]` was ONE slot
+    # shared by eight algorithms. `present` is computed from algorithm-specific artifacts
+    # (runs/rl_<algo>/agent.pt) while `current` was read from that shared slot, so the
+    # first objective to finish made every other objective's re-run skip itself -- and
+    # exit 0 while doing it, so the batch looked successful in squeue and in last_run.json.
+    #
+    # On 2026-11-29 that discarded five 2.5-hour GPU runs. Jobs 2279-2293 were submitted to
+    # validate the sequence-scale PG fix (ppo/rloo/drgrpo) and the collapse fix
+    # (grpo/gflownet); nine printed `skip - already run against v3/76ab324c1825` and the
+    # tenth failed on pool size. The quarantined invalid runs in
+    # runs/_broken_sequence_scale_kl/ and runs/_degenerate_collapse/ are therefore still
+    # what scripts/compare_sweeps.py reads, and the fixes have never been exercised.
+    #
+    # tests/test_cycle_isolation.py notes that a distinct --cycle makes `present` False and
+    # so sidesteps this for a FRESH cycle number. It does not help a re-run of a cycle
+    # number, or of an RL objective, whose output directory already exists -- which is
+    # exactly what a fix needs to do. Keyed per variant, each gets its own record and log.
+    pkey: str = ""
+
+    @property
+    def key(self) -> str:
+        """state.json / last_run.json key. The variant key when there is one."""
+        return self.pkey or self.name
+
+    @property
+    def log_name(self) -> str:
+        """`runs/pipeline/<log_name>.log`. Per variant, so a sweep keeps every funnel.
+
+        One shared `cycle.log` is why the pool -> gate -> audit -> Pareto counts for
+        cycle_11..cycle_15 are unrecoverable: each run truncated the previous one's, and
+        the surviving copy is the failed grpo attempt of 2026-11-29 20:38.
+        """
+        return self.key.replace(":", "_")
 
 
 def build_plan(version: str, device: str, cycle: int, skip_retro: bool,
@@ -193,7 +229,7 @@ def build_plan(version: str, device: str, cycle: int, skip_retro: bool,
                      if rl_algo == "dap"
                      else [f"{{runs}}/rl_{rl_algo}/agent.pt",
                            f"{{runs}}/rl_{rl_algo}/history.csv"]),
-              gpu=True,
+              gpu=True, pkey=f"rl:{rl_algo}",
               note=f"{rl_algo} policy optimisation against the PRODUCTION reward"),
 
         Stage("cycle", S(PY, "scripts/run_stage8_cycle.py", "prepare", "--cycle", cycle,
@@ -231,7 +267,7 @@ def build_plan(version: str, device: str, cycle: int, skip_retro: bool,
                          "--rl-csv", ("{runs}/rl_min/best_molecules.csv" if rl_algo == "dap" else f"{{runs}}/rl_{rl_algo}/best_molecules.csv")),
               needs=[("{runs}/rl_min/agent.pt" if rl_algo == "dap" else f"{{runs}}/rl_{rl_algo}/agent.pt"), "{proc}/rl_min/vocab.txt", "{proc}/ensemble"],
               makes=["{runs}/cycle_{cyc:02d}/candidates_pre_docking.csv"], gpu=True,
-              optional=True,
+              optional=True, pkey=f"cycle:{cycle}",
               note="pool -> hard gate -> dual-model audit -> Pareto -> docking request"),
 
         Stage("report", S(PY, "scripts/run_stage9_report.py"),
@@ -307,7 +343,7 @@ def input_versions(plan, state, stage, ctx) -> dict:
     producer = {}
     for st in plan:
         for m in st.makes:
-            producer[str(expand(m, ctx))] = st.name
+            producer[str(expand(m, ctx))] = st.key
     out = {}
     for n in stage.needs:
         path = str(expand(n, ctx))
@@ -453,7 +489,7 @@ def main(argv=None) -> int:
         print(f"  dataset   {fp[:16] or '(stage 1 not run)'}\n")
         for s in plan:
             present = all(artifact_ok(expand(m, ctx)) for m in s.makes) if s.makes else False
-            cur, why = stage_is_current(state, s.name, a.version, fp,
+            cur, why = stage_is_current(state, s.key, a.version, fp,
                                         s.version_independent)
             if present and cur:
                 flag = "done"
@@ -484,11 +520,12 @@ def main(argv=None) -> int:
         tag = f"[{s.name}]"
         made = [expand(m, ctx) for m in s.makes]
         present = bool(s.makes) and all(artifact_ok(m) for m in made)
-        current, why = stage_is_current(state, s.name, a.version, fp,
+        current, why = stage_is_current(state, s.key, a.version, fp,
                                         s.version_independent)
         if present and current and not a.force:
-            print(f"{tag} skip - already run against {a.version}/{fp[:12] or 'n-a'}")
-            run_meta["stages"][s.name] = {"status": "skipped", "reason": "current"}
+            print(f"{tag} skip - already run against {a.version}/{fp[:12] or 'n-a'} "
+                  f"(provenance key {s.key!r})")
+            run_meta["stages"][s.key] = {"status": "skipped", "reason": "current"}
             continue
         if present and not current and not a.force and not a.assume_current:
             # The artifacts exist but were not produced from this dataset. Re-running is the
@@ -496,9 +533,9 @@ def main(argv=None) -> int:
             print(f"{tag} STALE - outputs exist but {why}; re-running")
         if present and not current and a.assume_current:
             print(f"{tag} adopt - outputs exist, {why}, --assume-current given")
-            state[s.name] = {"version": a.version, "dataset_sha256": fp,
-                             "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "adopted": True}
-            run_meta["stages"][s.name] = {"status": "adopted", "reason": why}
+            state[s.key] = {"version": a.version, "dataset_sha256": fp,
+                            "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "adopted": True}
+            run_meta["stages"][s.key] = {"status": "adopted", "reason": why}
             state_p.write_text(json.dumps(state, indent=2))
             continue
 
@@ -522,7 +559,7 @@ def main(argv=None) -> int:
         if missing:
             msg = f"{tag} BLOCKED - missing input(s):\n    " + "\n    ".join(missing)
             print(msg)
-            run_meta["stages"][s.name] = {"status": "blocked", "missing": missing}
+            run_meta["stages"][s.key] = {"status": "blocked", "missing": missing}
             if not s.optional and not a.keep_going:
                 overall = 1
                 break
@@ -530,7 +567,7 @@ def main(argv=None) -> int:
             continue
 
         argv_r = [x.format(**ctx) if isinstance(x, str) else x for x in s.argv]
-        log_p = state_dir / f"{s.name}.log"
+        log_p = state_dir / f"{s.log_name}.log"
         print(f"{tag} {s.note}")
         print(f"{tag} $ {' '.join(shlex.quote(x) for x in argv_r)}")
         print(f"{tag} log -> {log_p}")
@@ -563,7 +600,7 @@ def main(argv=None) -> int:
         absent = [str(m) for m in made if not artifact_ok(m)]
         ok = rc == 0 and not absent
         status = "ok" if ok else ("failed" if rc else "no-output")
-        run_meta["stages"][s.name] = {
+        run_meta["stages"][s.key] = {
             "status": status, "returncode": rc, "seconds": round(dt, 1),
             "log": str(log_p), "missing_outputs": absent,
         }
@@ -576,13 +613,13 @@ def main(argv=None) -> int:
             if s.makes:
                 # Re-read the fingerprint: the `data` stage is what creates it.
                 cur_fp = dataset_fingerprint(proc, a.version)
-                state[s.name] = {"version": a.version, "dataset_sha256": cur_fp,
-                                 "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                 "seconds": round(dt, 1)}
+                state[s.key] = {"version": a.version, "dataset_sha256": cur_fp,
+                                "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                "seconds": round(dt, 1)}
                 if inputs:
-                    state[s.name]["input_versions"] = inputs
+                    state[s.key]["input_versions"] = inputs
                 if mixed:
-                    state[s.name]["mixed_provenance"] = sorted(
+                    state[s.key]["mixed_provenance"] = sorted(
                         {v["version"] for v in mixed.values()} | {a.version})
         else:
             print(f"{tag} FAILED after {dt/60:.1f} min (exit {rc})")
