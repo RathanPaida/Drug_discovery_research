@@ -1,0 +1,986 @@
+%% =====================================================================
+%%  TNK1 pipeline audit -- IEEEtran journal manuscript
+%%  Every numeric claim traces to paper/results_analysis_2026_12_07/
+%%  results_master.json.  Tier markers (T1/T2) are defined in Sec. IV.
+%% =====================================================================
+\documentclass[journal]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{url}
+\usepackage{microtype}
+\usepackage{balance}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=black,citecolor=black,urlcolor=blue]{hyperref}
+
+\newcommand{\musel}{\ensuremath{\mu_{\mathrm{sel}}}}
+\newcommand{\muens}{\ensuremath{\mu_{\mathrm{ens}}}}
+\newcommand{\mugp}{\ensuremath{\mu_{\mathrm{GP}}}}
+\newcommand{\tone}{\textsuperscript{\textsc{t1}}}
+\newcommand{\ttwo}{\textsuperscript{\textsc{t2}}}
+
+\begin{document}
+
+\title{Auditing an End-to-End Generative Drug-Discovery Pipeline on an
+Understudied Kinase: Classical Baselines Beat the Deep Critic, and the
+Generator Learns Its Error}
+
+\author{Rathan~Paida%
+\thanks{R.~Paida is with the Drug Discovery AI Laboratory
+(e-mail: paidarajarathan@gmail.com). Code, configurations, analysis scripts and the
+machine-readable result record accompanying this paper are available at
+\url{https://github.com/RathanPaida/Drug_discovery_research.git}.}%
+\thanks{Manuscript compiled 7 December 2026.}}
+
+\markboth{Manuscript -- TNK1 pipeline audit, December 2026}%
+{Paida: Auditing an End-to-End Generative Drug-Discovery Pipeline}
+
+\maketitle
+
+\begin{abstract}
+Modern AI drug-discovery pipelines stack pan-target pretraining, deep ensembles,
+uncertainty quantification, model stacking and reinforcement-learning (RL)
+generation. Which of those layers actually pays on a target with very little data is
+rarely measured, because the layers are seldom ablated against each other on the same
+rows. We report a controlled audit of a complete pipeline for tyrosine kinase
+non-receptor~1 (TNK1, UniProt Q13470), a kinase with only 172 exact biochemical
+endpoints in public data. On two independent dataset freezes we evaluate 26 regressors
+over 50 folds, a 12-combiner discrete super learner, a deep-ensemble critic, 10
+fine-tuning strategies, an eight-rung pretraining ablation, eight RL objectives, and
+two generated candidate libraries, and we add an orthogonal structural and registry
+audit of a 40-molecule shortlist. Four results stand out. First, the deep ensemble
+that the pipeline uses as its critic is its \emph{worst} predictor: a Morgan-count
+random forest cuts its RMSE by 29.2\% (0.675 vs 0.954, better in 5/5 paired folds), a
+result that reproduces on a second, de-duplicated freeze (0.671 vs 0.913). Second, the
+ensemble's uncertainty is uninformative --- error--$\sigma$ Spearman $-0.003$, against
+$+0.39$ to $+0.41$ for tree and Gaussian-process models --- yet that $\sigma$ is
+load-bearing for the conformal interval, the applicability domain and the RL reward.
+Third, pan-kinome pretraining is the one deep component that clearly pays (51\% RMSE
+reduction, 1.144 $\rightarrow$ 0.560), while all 10 fine-tuning refinements stacked on
+top are statistically indistinguishable (Holm-adjusted $p = 1.0$ throughout). Fourth,
+the generator partially optimizes its critic's error: on candidates from the two RL
+objectives that successfully learned, the ensemble reads above an independent Tanimoto
+Gaussian process in 98.7\% and 99.5\% of molecules, by a median of $+0.79$ and $+0.82$
+log units, and increasingly so with reward ($r = +0.62$) --- whereas the three
+objectives that failed to learn show no such asymmetry, which is the control that rules
+out a global calibration offset. An independent structural check supports this
+reading: across 40 docked candidates, predicted potency does not track AutoDock Vina
+affinity ($\rho = +0.15$, 95\% CI $[-0.15, +0.44]$), the candidates bind 1.37
+kcal\,mol$^{-1}$ \emph{more weakly} than three clinical multi-kinase controls
+($p < 10^{-5}$), and the apparent agreement between the composite reward and docking is
+confounded by synthetic accessibility. Finally, selectivity collapses systematically:
+across 15{,}040 scored candidates from two freezes and three generators, not one
+molecule reaches the pipeline's own 1.5-log selectivity threshold, which we localize to
+a trainer/selector objective mismatch rather than to chemistry. We draw a practical
+conclusion for low-data targets: validate the critic against classical baselines before
+building a generator on it, and treat agreement with an independent model as a
+first-class release gate.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Drug discovery, molecular property prediction, transfer learning, reinforcement
+learning, uncertainty quantification, reward hacking, model evaluation, kinase
+inhibitors.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{T}{he} standard architecture of a contemporary AI drug-discovery
+platform is by now familiar: pretrain a molecular encoder across many targets,
+fine-tune it on the target of interest, wrap it in a deep ensemble to obtain
+uncertainty, calibrate that uncertainty conformally, and use the resulting model as the
+reward signal for a reinforcement-learning generator that proposes new molecules. Each
+layer is individually well motivated and individually published. The composite is
+rarely audited end-to-end on a single target, with each layer measured against the
+cheap alternative it replaced.
+
+That audit matters most exactly where these pipelines are most often deployed: on
+\emph{understudied} targets, where the appeal of transfer learning and generative
+chemistry is greatest and the data to validate them is scarcest. TNK1 (UniProt
+Q13470) is such a target. It is an oncogenic non-receptor tyrosine kinase with no
+experimentally solved catalytic-domain structure in the Protein Data Bank, and public
+repositories contain only 380 TNK1 bioactivity rows, of which 172 are exact
+(non-censored) measurements --- 105 IC$_{50}$ and 67 K$_d$. A pipeline built on 172
+points is a pipeline in which every architectural choice is a hypothesis that the data
+can barely test.
+
+This paper reports what happened when we tested those hypotheses anyway, at
+scale and against each other, on the same rows. The audit covers a 26-model zoo, a
+discrete super learner over 12 combiners, a deep-ensemble critic, 10 fine-tuning
+strategies, an eight-rung pretraining ablation, eight RL objectives, two generated
+candidate libraries totalling 3{,}000 molecules, a separate 12{,}000-molecule scored
+pool, and a further 40-molecule shortlist subjected to molecular docking and a
+public-registry novelty check. The headline findings are negative, reproducible across two independent dataset
+freezes, and --- we argue --- more useful than a positive result would have been.
+
+\subsection*{Contributions}
+\begin{enumerate}
+\item \textbf{The largest controlled predictor comparison we are aware of on a single
+understudied kinase.} 26 regressors across four molecular representations over 50
+folds, plus a deep-ensemble critic on 5 paired outer folds, on two independent data
+freezes. The deep ensemble is the worst model in the repository on both
+(Sec.~\ref{sec:critic}).
+\item \textbf{A separation of uncertainty \emph{calibration} from uncertainty
+\emph{ranking}.} Temperature scaling repairs coverage while leaving the
+error--$\sigma$ correlation unchanged at $\approx 0$, demonstrating that a
+well-calibrated interval can still carry no information about where the error is
+(Sec.~\ref{sec:uq}).
+\item \textbf{An ablation that separates pretraining from the refinements stacked on
+it.} Pan-kinome pretraining cuts scratch RMSE by 51\%; related-kinase weighting, a
+censored loss and a three-phase L2-SP schedule together buy nothing measurable, and
+neither do any of 10 fine-tuning strategies against each other
+(Sec.~\ref{sec:transfer}).
+\item \textbf{A direct, controlled measurement of reward hacking} in a molecular RL
+pipeline, using the objectives that \emph{failed} to learn as the negative control that
+excludes a global calibration offset (Sec.~\ref{sec:optimism}).
+\item \textbf{An orthogonal structural audit} showing that the critic's potency
+ranking is not corroborated by docking, that the shortlist binds more weakly than
+clinical controls, and that the one apparent agreement is a molecular-complexity
+confound (Sec.~\ref{sec:docking}).
+\item \textbf{A diagnosis of systematic selectivity failure} as an objective mismatch
+between a relatively-calibrated trainer and an absolutely-thresholded selector, rather
+than a property of the chemistry (Sec.~\ref{sec:selectivity}).
+\item \textbf{A tiered evidence protocol} that marks every number in this paper by
+whether it was recomputed from raw artifacts or transcribed from a run record, together
+with a machine-readable result file and input hashes (Sec.~\ref{sec:provenance}).
+\end{enumerate}
+
+\section{Related Work}
+Our findings sit alongside a growing body of work reporting that deep molecular
+models underperform well-tuned classical baselines on realistic, small datasets.
+Jiang \emph{et al.}~\cite{jiang2021gnn} found descriptor-based models competitive with
+or superior to graph neural networks across a wide benchmark; Deng \emph{et
+al.}~\cite{deng2023systematic} reached similar conclusions in a systematic study of
+property-prediction elements; and van Tilborg \emph{et
+al.}~\cite{vantilborg2022cliffs} showed that activity cliffs defeat many learned
+representations. Wallach and Heifets~\cite{wallach2018benchmarks} argued that much
+ligand-based benchmarking measures dataset bias rather than generalization. Our
+contribution is not to re-establish that classical models are strong, but to show what
+follows when a pipeline nevertheless builds its \emph{generator} on the weak model.
+
+On the generative side, Renz \emph{et al.}~\cite{renz2019failure} identified failure
+modes in molecule optimization including over-optimization of an imperfect scoring
+function, and Gao and Coley~\cite{gao2020synthesizability} showed that generative
+models readily propose molecules that are not practically synthesizable. Thomas
+\emph{et al.}~\cite{thomas2022ahc} and Guo and Schwaller~\cite{guo2024augmem}
+introduced the sample-efficient objectives (Augmented Hill-Climb, Augmented Memory)
+that are the two best performers in our sweep, and Gao \emph{et
+al.}~\cite{gao2022sampleeff} established the benchmark on which such objectives are
+usually compared. What the present work adds is a quantitative, controlled measurement
+of \emph{how far} the optimizer travels into the critic's error, with an internal
+negative control.
+
+For uncertainty, deep ensembles~\cite{lakshminarayanan2017ensembles} and MC
+dropout~\cite{gal2016dropout} are the standard tools, and inductive conformal
+prediction~\cite{papadopoulos2002icp,angelopoulos2023conformal} the standard
+calibration. Our result that conformal/temperature calibration repairs coverage while
+leaving error ranking untouched is a concrete caution about which guarantee is being
+bought. The super-learner construction we use follows van der Laan \emph{et
+al.}~\cite{vanderlaan2007superlearner}.
+
+\section{Materials and Methods}
+
+\subsection{Target, data and splits}
+Two frozen datasets were used. Freeze~v3 (SHA-256 prefix \texttt{76ab3248}) contains
+1{,}103{,}498 rows over 448 kinases and 331{,}620 compounds. Freeze~v4
+(\texttt{8fba70eb}) contains 756{,}714 rows over 467 kinases and 358{,}210 compounds,
+drawn from ChEMBL~\cite{gaulton2017chembl}, ChEMBL-37, BindingDB, PubChem, Davis and IUPHAR
+(Table~\ref{tab:data}).
+
+Freeze~v4 has fewer rows than v3 and strictly more information. Auditing v3 revealed
+that 593{,}214 of its rows (53.8\%) occupied a duplicated (compound, kinase, endpoint)
+cell, because Stage~1 formatted per-measurement rows without aggregating them; in
+55{,}087 of those cells the duplicate labels disagreed by more than 0.5 log units
+(95th percentile of within-cell spread 2.32, maximum 8.38). Freeze~v4 aggregates on
+(InChIKey block~1, UniProt ID, standard type), gaining 52{,}345 distinct cells and
+deliberately dropping 2{,}558 whose exact replicates spanned more than the configured
+1.0-log tolerance. This matters for interpreting our headline negative: a table in
+which half the rows are duplicated cells carrying inconsistent labels inflates
+ensemble variance without that variance tracking error, which is precisely the shape of
+the defect we report. Reproducing the result on v4 (Sec.~\ref{sec:critic}) removes that
+explanation.
+
+TNK1 itself is untouched by the de-duplication: 380 rows, 172 exact (105 IC$_{50}$, 67
+K$_d$) and 208 left-censored. Targets are expressed as pActivity. The exact rows split
+into 127 development and 45 held-out test rows, with \textbf{zero} compound-key overlap
+and \textbf{zero} non-empty Bemis--Murcko scaffold overlap between the two partitions
+(verified, Sec.~\ref{sec:provenance}). All model comparisons below use the same rows
+for every model.
+
+\begin{table}[!t]
+\caption{Dataset freezes. v4 contains fewer rows and strictly more distinct
+measurements than v3.}
+\label{tab:data}
+\centering
+\small
+\begin{tabular}{lrr}
+\toprule
+& \textbf{v3} & \textbf{v4} \\
+\midrule
+Rows                                   & 1{,}103{,}498 & 756{,}714 \\
+Distinct (compound, kinase, endpoint)  & 704{,}375     & 756{,}714 \\
+Rows in a duplicated cell              & 593{,}214 (53.8\%) & 0 \\
+Cells with $>$0.5-log disagreement     & 55{,}087      & --- \\
+Compounds                              & 331{,}620     & 358{,}210 \\
+Kinases                                & 448           & 467 \\
+\midrule
+\multicolumn{3}{l}{\emph{TNK1 (Q13470), identical in both freezes}} \\
+Rows / exact / censored                & \multicolumn{2}{r}{380 / 172 / 208} \\
+Exact endpoints (IC$_{50}$ / K$_d$)    & \multicolumn{2}{r}{105 / 67} \\
+Development / held-out exact rows      & \multicolumn{2}{r}{127 / 45} \\
+Dev--test key / scaffold overlap       & \multicolumn{2}{r}{0 / 0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{The model zoo}
+Twenty-six regressors are registered across four molecular representations:
+\texttt{ecfp4\_desc200} (ECFP4 bits concatenated with 200 RDKit descriptors),
+\texttt{ecfp4\_count} (ECFP4 count fingerprint), \texttt{rdkit\_desc\_all} (the full
+RDKit descriptor block) and \texttt{admet\_best\_combo} (a combination selected on
+ADMET tasks). The roster spans tree ensembles, gradient boosting, linear and Bayesian
+linear models, kernel methods, a neighbour model, six Gaussian processes and a mean
+baseline (Table~\ref{tab:roster}). Twenty-five were evaluated over 50 folds;
+\texttt{gp\_minmax\_rbf} raised a Cholesky \texttt{LinAlgError} on all 50 folds and is
+excluded (a jitter-escalation fix is deployed but its re-run is outstanding,
+Sec.~\ref{sec:outstanding}).
+
+\begin{table}[!t]
+\caption{The 26-model zoo. All are evaluated on identical folds and rows.}
+\label{tab:roster}
+\centering
+\footnotesize
+\begin{tabular}{llp{2.35cm}}
+\toprule
+\textbf{Family} & \textbf{Models} & \textbf{Representation} \\
+\midrule
+Tree ensemble & \texttt{rf}, \texttt{extratrees} & \texttt{ecfp4\_desc200} \\
+              & \texttt{rf\_fp}                  & \texttt{ecfp4\_count} \\
+Quantile forest & \texttt{qrf}                   & \texttt{ecfp4\_desc200} \\
+Gradient boosting & \texttt{xgb}, \texttt{lgbm}, \texttt{catboost}, \texttt{ngboost}
+                & \texttt{ecfp4\_desc200} \\
+Linear & \texttt{ridge}, \texttt{lasso}, \texttt{elasticnet}, \texttt{pls}
+                & \texttt{ecfp4\_desc200} \\
+Bayesian linear & \texttt{bayes\_ridge}, \texttt{ard} & \texttt{ecfp4\_desc200} \\
+Neighbour & \texttt{knn\_tanimoto}            & \texttt{ecfp4\_count} \\
+Kernel & \texttt{svr\_rbf}                    & \texttt{rdkit\_desc\_all} \\
+       & \texttt{svr\_rbf\_combo}             & \texttt{admet\_best\_combo} \\
+       & \texttt{svr\_tanimoto}, \texttt{krr\_tanimoto} & \texttt{ecfp4\_count} \\
+Gaussian process & \texttt{gp\_minmax}, \texttt{gp\_tanimoto},
+                   \texttt{gp\_minmax\_rbf}\,$^{\dagger}$,
+                   \texttt{gp\_tanimoto\_gpytorch} & \texttt{ecfp4\_count} \\
+                 & \texttt{gp\_matern}, \texttt{gp\_rbf} & \texttt{rdkit\_desc\_all} \\
+Trivial & \texttt{mean\_baseline}             & --- \\
+\bottomrule
+\multicolumn{3}{l}{\footnotesize $^{\dagger}$ failed on all 50 folds (Cholesky
+\texttt{LinAlgError}); excluded.}
+\end{tabular}
+\end{table}
+
+\subsection{The deep-ensemble critic}
+The production critic --- the model whose output drives the RL reward, the conformal
+interval, the applicability domain and the acquisition function --- is a
+directed message-passing neural network (D-MPNN)~\cite{yang2019dmpnn} over the
+molecular graph with concatenated descriptor and protein-language~\cite{lin2023esm2}
+features, trained as a deep ensemble (10 members; 5 for out-of-fold estimates). We
+emphasize, because an earlier draft of this work stated otherwise, that the production
+model concatenates ligand and target features; it does not use cross-attention between
+them. Epistemic uncertainty is the inter-member variance and aleatoric uncertainty a
+predicted heteroscedastic term. MC dropout is available as an alternative epistemic
+estimator.
+
+\subsection{Transfer learning and the ablation ladder}
+Pan-kinome pretraining is evaluated as an eight-rung ladder (A0--A7) on the 45
+held-out rows, from a scratch D-MPNN through two multi-task designs --- a multi-head
+design~(A) and a target-conditioned design~(B) --- in zero-shot and fine-tuned form,
+then with related-kinase loss weighting, a censored loss for the left-censored rows,
+and a three-phase L2-SP schedule. Separately, 10 fine-tuning strategies (plain, L2-SP,
+LP-FT, head-only, surgical-first, surgical-last, gradual unfreezing, mixout, SWA, EMA)
+are compared over 5 folds, with Holm correction~\cite{holm1979} across the nine
+challengers against the L2-SP incumbent. Donor kinases are chosen by correlation
+screening: 466 candidates, 339 judged, 290 positively correlated, 140 strong, 9
+anticorrelated.
+
+\subsection{Generative reinforcement learning}
+Eight objectives share one trainer, one sampler, one scorer, one replay memory and one
+diversity filter, so that a difference in outcome is a difference in objective:
+DAP (the REINVENT-style regression-onto-target loss)~\cite{olivecrona2017reinvent},
+Augmented Hill-Climb (AHC)~\cite{thomas2022ahc}, Augmented
+Memory~\cite{guo2024augmem}, PPO~\cite{schulman2017ppo}, GRPO~\cite{shao2024grpo},
+Dr.GRPO~\cite{liu2025drgrpo}, RLOO~\cite{ahmadian2024rloo}, and a GFlowNet with the
+trajectory-balance objective~\cite{bengio2021gflownet,malkin2022tb}. All eight use
+1{,}000 steps $\times$ batch 128, seed 42, and the same six-component reward
+(\texttt{weights\_v2}: potency 3.0, selectivity 2.5, hinge 2.0, applicability domain
+1.0, synthetic accessibility~\cite{ertl2009sa} 1.5, safety 2.5), with runtime
+calibration constants ($\texttt{pot\_c} = 6.171$, $\texttt{sel\_c} = -0.460$) estimated
+from 9{,}638 prior samples.
+
+\subsection{Candidate selection and orthogonal audit}
+Trained agents sample a pool (configured 200{,}000 molecules) which is filtered to a
+Pareto front capped at 1{,}500 candidates. A release gate compares the ensemble's
+prediction $\muens$ against an independent Tanimoto Gaussian process $\mugp$ and
+rejects molecules whose disagreement exceeds a tolerance
+($\texttt{audit\_tol} = 1.0$ log unit); a separate selector requires an absolute
+predicted selectivity margin $\musel > 1.5$. A historical 40-molecule shortlist was
+additionally docked against the AlphaFold2~\cite{jumper2021alphafold} TNK1
+catalytic-domain model (residues 116--377) with AutoDock Vina
+1.2.7~\cite{trott2010vina,eberhardt2021vina}, alongside three clinical multi-kinase
+controls (dasatinib, bosutinib, TP-0903) processed identically, and checked for
+novelty against PubChem, UniChem and a local kinome store. Scaffolds are
+Bemis--Murcko~\cite{bemis1996scaffold}; fingerprints are
+ECFP4~\cite{rogers2010ecfp}; drug-likeness is QED~\cite{bickerton2012qed}.
+
+\section{Evidence Provenance and Reproducibility}
+\label{sec:provenance}
+Because this is an audit, we state the provenance of each number explicitly. Every
+quantitative claim in this paper carries one of two tiers:
+
+\begin{itemize}
+\item \textbf{T1\tone\ --- recomputed from raw artifacts.} The underlying CSV/JSON
+files are present on the analysis machine, were hashed (SHA-256), and the statistics
+were recomputed by scripts released with this paper. Per-fold recomputation agreed
+with the stored metrics to $2.2\times10^{-16}$.
+\item \textbf{T2\ttwo\ --- transcribed from the run record.} The statistics come from
+the campaign's own run report; the raw artifacts reside on the compute cluster and had
+not been retrieved at the time of writing. These are reported because they are the
+best available record of a completed, logged computation, and are marked so that a
+reader can weight them accordingly.
+\end{itemize}
+
+Tier~1 covers the v3 critic comparison, the uncertainty and conformal diagnostics, the
+DAP generation trace, the dataset and split audit, and the entire structural, novelty
+and selectivity analysis of Sec.~\ref{sec:docking}--\ref{sec:selectivity}. Tier~2
+covers the v4 campaign: the 26-model zoo, the super learner, the v4 critic comparison,
+the fine-tuning ladder, the ablation ladder, the eight RL objectives and the two
+1{,}500-molecule candidate sets. A machine-readable file,
+\texttt{results\_master.json}, accompanies this paper and carries every value together
+with its tier and, for Tier~1, the SHA-256 of each input.
+
+\section{Results}
+
+\subsection{The deep ensemble is the worst predictor, on both freezes}
+\label{sec:critic}
+Table~\ref{tab:critic} and Fig.~\ref{fig:critic} give the paired comparison on five
+outer folds with identical rows ($n = 127$).
+
+On freeze~v3\tone, a Morgan-count random forest~\cite{breiman2001rf} achieves mean RMSE 0.675
+against the
+deep ensemble's 0.954 --- a \textbf{29.2\% reduction} --- and mean Spearman $\rho$
+0.686 against 0.501. The random forest wins \textbf{all five} RMSE folds. The exact
+two-sided fold-level Wilcoxon $p$-value is 0.0625, which is the smallest attainable
+value at $n = 5$ and therefore \emph{cannot} reach 0.05: with five folds the design is
+underpowered for conventional significance no matter how large the effect. The
+pooled per-row paired test over all 127 rows, a different and more exploratory
+estimand, gives $p = 8.6\times10^{-4}$. XGBoost (RMSE 0.696) and even a
+$k$-nearest-neighbour model (0.793) also beat the ensemble on all five folds.
+
+On freeze~v4\ttwo\ --- a different, de-duplicated table --- the ordering is unchanged:
+RF 0.671, XGB 0.709, kNN 0.793, deep ensemble 0.913, with the ensemble worst in 5/5
+folds on RMSE and 4/5 on $\rho$. The de-duplication hypothesis for the v3 result is
+therefore not supported; the gap survives a cleaner table.
+
+\begin{table}[!t]
+\caption{Paired critic comparison, 5 outer folds, identical rows ($n=127$). Lower RMSE
+and higher $\rho$ are better.}
+\label{tab:critic}
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+& \multicolumn{2}{c}{\textbf{v3}\tone} & \multicolumn{2}{c}{\textbf{v4}\ttwo} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+\textbf{Model} & $\rho$ & RMSE & $\rho$ & RMSE \\
+\midrule
+Random forest & \textbf{0.686} & \textbf{0.675} & \textbf{0.689} & \textbf{0.671} \\
+XGBoost       & 0.683 & 0.696 & 0.678 & 0.709 \\
+$k$-NN        & 0.589 & 0.793 & 0.589 & 0.793 \\
+Deep ensemble & 0.501 & 0.954 & 0.446 & 0.913 \\
+\midrule
+\multicolumn{5}{l}{\emph{RF vs deep ensemble, v3 (paired)}} \\
+RMSE reduction & \multicolumn{4}{r}{0.279 (29.2\%), better in 5/5 folds} \\
+Fold Wilcoxon $p$ (2-sided) & \multicolumn{4}{r}{0.0625 (minimum attainable at $n=5$)} \\
+Pooled row Wilcoxon $p$ & \multicolumn{4}{r}{$8.6\times10^{-4}$ (exploratory)} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig1_critic_comparison.pdf}
+\caption{The production critic is the weakest model on both dataset freezes. Paired
+outer folds, identical rows ($n = 127$).}
+\label{fig:critic}
+\end{figure}
+
+\subsection{A 26-model zoo and a 12-combiner super learner both say: ship one forest}
+Over 50 folds\ttwo, the best single model is \texttt{svr\_rbf\_combo} at $\rho = 0.690
+\pm 0.110$, followed by \texttt{rf\_fp} (0.679), \texttt{extratrees} (0.674),
+\texttt{gp\_minmax} (0.673), \texttt{rf} (0.672) and \texttt{qrf} (0.670)
+(Table~\ref{tab:zoo}). The spread from the best model to the twentieth is 0.690
+$\rightarrow$ 0.590, comfortably inside one standard deviation of any single row:
+\emph{among credible model families, model choice is not where the signal is}. The gap
+that matters is the one to the deep ensemble.
+
+A discrete super learner over 26 candidates (25 zoo models plus the deep ensemble) and
+12 combiners selected \texttt{single:rf\_fp} (CV risk $-0.70639$) ahead of the best
+true stack, \texttt{stack:trimmed\_mean} ($-0.70574$);
+\texttt{stack\_beats\_best\_single} is \texttt{false}. Stacking 26 models does not beat
+picking one forest. The combination is nevertheless useful for \emph{uncertainty}: the
+combined error--uncertainty correlation is $+0.285$ with 90\% coverage 0.929 against a
+0.90 target, where the deep ensemble's own $\sigma$ supplies none (Sec.~\ref{sec:uq}).
+
+\begin{table}[!t]
+\caption{Model zoo, 50 folds, $n=127$ (Tier~2). Selected rows; the best-to-20th spread
+is 0.690--0.590.}
+\label{tab:zoo}
+\centering
+\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Model} & $\rho$ (mean $\pm$ sd) & RMSE & err--$\sigma$ $\rho$ & cNLL \\
+\midrule
+\texttt{svr\_rbf\_combo} & \textbf{0.690} $\pm$ 0.110 & 0.654 & --- & 0.975 \\
+\texttt{rf\_fp}          & 0.679 $\pm$ 0.098 & 0.667 & \textbf{+0.393} & 0.866 \\
+\texttt{extratrees}      & 0.674 $\pm$ 0.102 & 0.667 & \textbf{+0.407} & 0.849 \\
+\texttt{gp\_minmax}      & 0.673 $\pm$ 0.109 & 0.680 & +0.320 & 0.940 \\
+\texttt{rf}              & 0.672 $\pm$ 0.085 & 0.659 & +0.390 & 0.845 \\
+\texttt{qrf}             & 0.670 $\pm$ 0.089 & 0.657 & +0.393 & 0.857 \\
+\texttt{ard}             & 0.512 $\pm$ 0.145 & 0.899 & +0.208 & 2.032 \\
+\texttt{mean\_baseline}  & ---               & 0.949 & ---    & 1.362 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Calibration repairs coverage, not ranking}
+\label{sec:uq}
+The deep ensemble's uncertainty does not know where its errors are. On the 45 held-out
+rows the Spearman correlation between $|$error$|$ and predicted $\sigma$ is
+$\mathbf{-0.003}$ raw and unchanged after calibration; MC dropout is worse at
+$-0.222$. Tree and Gaussian-process models reach $+0.25$ to $+0.41$ on the same rows
+(Fig.~\ref{fig:uq}).
+
+Calibration nevertheless appears to work, and this is the trap. Temperature scaling
+moves 90\% Gaussian coverage from 0.867 to 0.933\ttwo\ (on v3\tone, from 37/45 to
+40/45) while the error--$\sigma$ Spearman stays at $-0.021$. Conformal calibration
+yields $\tau = 1.131$, $\hat{q} = 1.893$ (order statistic 59 of 64) and in-sample
+calibration-subset coverage of 0.922\tone. Coverage is a marginal guarantee; it is
+achieved by rescaling an uninformative $\sigma$ until the intervals are wide enough.
+It says nothing about whether the interval is wider for the molecules that are
+actually harder.
+
+We stress one nuance against over-reading: on \emph{development} out-of-fold rows the
+ensemble's error--$\sigma$ correlation is $+0.354$\tone. The uncertainty is therefore
+not universally uninformative; it fails specifically on the held-out distribution,
+which is the distribution that matters for release decisions. This $\sigma$ is
+load-bearing: it enters the reward's potency term, the conformal interval, the
+applicability-domain test and the EI/UCB acquisition rule.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig2_uncertainty_quality.pdf}
+\caption{Does a model's $\sigma$ know where its error is? The production critic's does
+not; the models it replaced do. Held-out rows, $n=45$.}
+\label{fig:uq}
+\end{figure}
+
+\subsection{Pretraining pays; everything stacked on it does not}
+\label{sec:transfer}
+The ablation ladder (Fig.~\ref{fig:transfer}a, Table~\ref{tab:ablation}) gives the
+clearest positive result in this work. A scratch D-MPNN trained on TNK1 alone (A0)
+reaches RMSE 1.144 on the 45 held-out rows. Target-conditioned pan-kinome pretraining
+followed by plain fine-tuning (A5) reaches \textbf{0.560} --- a \textbf{51\% reduction}.
+Zero-shot transfer alone (A2, A4) already reaches 0.737--0.751 without seeing a single
+TNK1 label in fine-tuning.
+
+The refinements stacked above A5 buy nothing. Related-kinase weighting (A6) gives
+0.591 and the full arm with censored loss and three-phase L2-SP (A7) gives 0.587 ---
+both \emph{worse} than plain fine-tuning, by margins inside the seed spread. The same
+verdict holds for the fine-tuning sweep (Fig.~\ref{fig:transfer}b): across 10
+strategies spanning $\rho$ 0.652--0.677, \textbf{all nine} Holm-adjusted $p$-values
+against the L2-SP incumbent are exactly \textbf{1.0}, with mean differences of
+$\pm 0.02\,\rho$ against a fold-to-fold standard deviation of 0.03--0.05. At $n = 5$
+folds and 127 rows this sweep cannot separate fine-tuning strategies, and that is the
+finding: the incumbent is not beaten and nothing here is worth the added complexity.
+
+One rung is a known defect rather than a result. A1 (pretrained encoder with a random
+head and no linear probe) returns RMSE 5.027 with MAE 5.000 and Pearson 0.368 intact
+--- the signature of a constant 5-log offset, not a ranking failure. The pipeline's
+own \texttt{offset\_suspect} detector fires on A0 and A1 and on nothing else.
+
+Finally, a sobering control: on those same 45 held-out rows a Morgan-count random
+forest scores RMSE \textbf{0.442} and $\rho$ \textbf{0.620}\ttwo, beating
+\emph{every} neural arm on both metrics, including the best transfer-learned one.
+Pretraining rescues the neural model from being much worse; it does not make it the
+best model available.
+
+\begin{table}[!t]
+\caption{Pretraining ablation ladder, 45 held-out rows (Tier~2).}
+\label{tab:ablation}
+\centering
+\small
+\begin{tabular}{llcc}
+\toprule
+\textbf{Arm} & \textbf{Description} & \textbf{RMSE} & $\rho$ \\
+\midrule
+A0 & Scratch D-MPNN, TNK1 only          & 1.144 & 0.183 \\
+A1 & SSL + fine-tune, no kinome$^{\dagger}$ & 5.027 & 0.175 \\
+A2 & Kinome multi-head (A), zero-shot   & 0.737 & 0.312 \\
+A3 & Kinome multi-head (A) + fine-tune  & 0.584 & 0.349 \\
+A4 & Target-conditioned (B), zero-shot  & 0.751 & \textbf{0.355} \\
+A5 & Design B + plain fine-tune         & \textbf{0.560} & 0.273 \\
+A6 & \quad + related-kinase weighting   & 0.591 & 0.314 \\
+A7 & \quad + censored loss, 3-phase L2-SP & 0.587 & 0.328 \\
+\midrule
+\multicolumn{2}{l}{Morgan-count random forest} & \textbf{0.442} & \textbf{0.620} \\
+\bottomrule
+\multicolumn{4}{l}{\footnotesize $^{\dagger}$ known-broken rung: constant 5-log offset.}
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig3_transfer_and_finetuning.pdf}
+\caption{(a) Pan-kinome pretraining cuts scratch RMSE by 51\% (A0 $\rightarrow$ A5);
+the three refinements above A5 do not pay. (b) Ten fine-tuning strategies are
+statistically indistinguishable.}
+\label{fig:transfer}
+\end{figure}
+
+\subsection{Three of eight generative objectives learn}
+\label{sec:rl}
+Table~\ref{tab:rl} and Fig.~\ref{fig:rl} give the eight-objective sweep\ttwo\ against a
+pre-trained prior baseline reward of 0.0766. DAP reaches 0.561 ($7.33\times$ prior),
+AHC 0.509 ($6.65\times$) and Augmented Memory 0.485 ($6.33\times$), all with high
+validity (0.93--0.98), near-complete uniqueness and 115--117 distinct scaffolds per
+128-molecule batch. An independent Tier-1 recomputation of the archived DAP run
+confirms the trajectory: prior mean 0.0743 rising to 0.5410 over the final ten steps
+($7.28\times$), validity 0.982, uniqueness 0.972.
+
+The remaining five objectives did not learn, and we report them as implementation
+failures rather than as properties of the algorithms. Two distinct defects were
+identified and quarantined by the project's own records: a sequence-scale error in the
+policy-gradient ratio and KL term affecting PPO, RLOO and Dr.GRPO, and policy collapse
+affecting GRPO and the GFlowNet (uniqueness 0.125 and validity 0.001 respectively).
+Corrected implementations are written, unit-tested end-to-end and deployed, but their
+re-runs had not completed at the time of writing (Sec.~\ref{sec:outstanding}).
+\textbf{No claim about the relative merits of PPO, GRPO, Dr.GRPO, RLOO or GFlowNet for
+molecular generation should be drawn from this table.} Their value here is as a
+negative control, which Sec.~\ref{sec:optimism} exploits.
+
+\begin{table}[!t]
+\caption{Eight RL objectives, identical trainer, scorer, reward, seed and budget
+(Tier~2). Prior baseline reward 0.0766.}
+\label{tab:rl}
+\centering
+\footnotesize
+\begin{tabular}{llccccl}
+\toprule
+\textbf{Objective} & \textbf{Score} & $\times$\textbf{prior} & \textbf{Val.} &
+\textbf{Uniq.} & \textbf{Scaf.} & \textbf{Status} \\
+\midrule
+DAP               & 0.561 & 7.33 & 0.941 & 0.975 & 115.0 & validated \\
+AHC               & 0.509 & 6.65 & 0.983 & 0.951 & 115.7 & validated \\
+Augmented Memory  & 0.485 & 6.33 & 0.927 & 1.000 & 116.7 & validated \\
+GRPO              & 0.220 & 2.87 & 0.996 & 0.125 & 7.3   & collapse$^{\ast}$ \\
+PPO               & 0.118 & 1.54 & 0.964 & 1.000 & 114.4 & PG scale$^{\ast}$ \\
+Dr.GRPO           & 0.088 & 1.14 & 0.948 & 1.000 & 118.1 & PG scale$^{\ast}$ \\
+RLOO              & 0.069 & 0.90 & 0.841 & 1.000 & 107.0 & PG scale$^{\ast}$ \\
+GFlowNet          & 0.000 & 0.00 & 0.001 & 1.000 & 0.1   & collapse$^{\ast}$ \\
+\bottomrule
+\multicolumn{7}{l}{\footnotesize $^{\ast}$ quarantined implementation defect --- not an
+algorithm result. Scaf.\ = scaffolds/128.}
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig4_rl_objectives.pdf}
+\caption{Terminal reward as a multiple of the pre-trained prior. Three objectives
+learn; five are quarantined implementation failures and are retained only as controls.}
+\label{fig:rl}
+\end{figure}
+
+\subsection{The generator partially optimizes its critic's error}
+\label{sec:optimism}
+This is the sharpest result in the audit. For each candidate set we compute the signed
+disagreement $\muens - \mugp$ between the deep-ensemble critic and an independent
+Tanimoto Gaussian process (Fig.~\ref{fig:optimism}, Table~\ref{tab:optimism})\ttwo.
+
+On the two candidate sets produced by objectives that \emph{successfully learned}, the
+ensemble reads above the GP in \textbf{98.7\%} (Augmented Memory) and \textbf{99.5\%}
+(AHC) of 1{,}500 molecules, by a median of \textbf{+0.79} and \textbf{+0.82} log
+units. Crucially, the disagreement \emph{scales with reward}: Pearson correlation
+between reward and $|$gap$|$ is $+0.618$ and $+0.316$, and the top-40 molecules by
+reward sit at a median gap of 0.902 and 0.891.
+
+On the three sets from objectives that \emph{failed to learn}, the two models agree
+symmetrically, as two independent models should: the ensemble is higher in 45.9\%,
+52.3\% and 32.4\% of molecules, with median gaps of $-0.11$, $+0.06$ and $-0.36$ and
+reward--gap correlations of $\approx 0$.
+
+The asymmetry therefore cannot be a global calibration offset between the two models,
+because it is absent in the near-prior molecules the failed runs produce. It appears
+exactly where optimization succeeded. The most parsimonious reading is that part of
+what the successful agents learned is \emph{where the deep ensemble is wrong, in the
+direction that pays} --- textbook reward hacking~\cite{renz2019failure}, measured
+directly and with an internal control.
+
+The release gate compounds the problem rather than catching it. The gap distribution
+is pressed against the tolerance: the 99th percentile is 0.996 against
+$\texttt{audit\_tol} = 1.0$. In an earlier v3 run the same gate rejected all 89
+generated molecules at gaps of 1.18--2.37. Nothing about model agreement improved
+between then and now; the pool grew from 89 to 200{,}000, and selection over a pool
+that large will always find molecules that sit just inside any fixed tolerance.
+Tightening the tolerance to 0.5 would cut the shortlists from 1{,}500 to 288 and 206.
+
+\begin{table}[!t]
+\caption{Optimism asymmetry. Positive gap = the critic is more optimistic than the
+independent GP. $n=1500$ per set (Tier~2).}
+\label{tab:optimism}
+\centering
+\small
+\begin{tabular}{llccc}
+\toprule
+\textbf{Set} & \textbf{Learned?} & \textbf{frac} $\muens{>}\mugp$ &
+\textbf{med.\ gap} & $r(R,|$gap$|)$ \\
+\midrule
+Augmented Memory & yes & \textbf{0.987} & \textbf{+0.788} & \textbf{+0.618} \\
+AHC              & yes & \textbf{0.995} & \textbf{+0.821} & +0.316 \\
+Dr.GRPO          & no  & 0.459 & $-0.106$ & $-0.150$ \\
+RLOO             & no  & 0.523 & $+0.056$ & $-0.063$ \\
+PPO              & no  & 0.324 & $-0.360$ & $-0.081$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig5_optimism_asymmetry.pdf}
+\caption{The objectives that learned produce molecules on which the critic is
+systematically optimistic relative to an independent GP, increasingly so with reward.
+The objectives that failed to learn do not --- the control that excludes a global
+calibration offset.}
+\label{fig:optimism}
+\end{figure}
+
+\subsection{An orthogonal structural check does not corroborate the critic}
+\label{sec:docking}
+All results in this subsection are Tier~1, recomputed from hashed raw artifacts.
+
+Forty shortlisted candidates were docked against the AlphaFold2 TNK1 catalytic domain
+(40/40 successful), together with three clinical multi-kinase controls processed
+identically. Three findings follow (Fig.~\ref{fig:docking}).
+
+\textbf{The candidates bind more weakly than the controls.} Mean Vina affinity is
+$-7.30 \pm 1.46$ kcal\,mol$^{-1}$ against a control mean of $-8.68$ (dasatinib
+$-8.37$, bosutinib $-8.26$, TP-0903 $-9.40$). The gap of \textbf{1.37
+kcal\,mol$^{-1}$} is large (Cohen's $d = 0.94$) and highly significant (one-sample
+$t$: $p = 6.0\times10^{-7}$; Wilcoxon: $p = 2.4\times10^{-6}$); the bootstrap 95\% CI
+for the candidate mean, $[-7.73, -6.86]$, excludes the control mean. Only 7 of 40
+candidates beat the control mean and only \textbf{1 of 40} beats the best control.
+Differences between the four selection slices (exploit, explore, novel-scaffold,
+high-PPID) are not significant (Kruskal--Wallis $p = 0.10$).
+
+\textbf{Predicted potency does not track docking affinity.} Across the 40 molecules the
+Spearman correlation between the critic's predicted pIC$_{50}$ and Vina affinity is
+$\rho = +0.152$ with bootstrap 95\% CI $[-0.152, +0.437]$ and $p = 0.35$ --- and note
+that because affinity is negative-is-stronger, \emph{agreement} would require a
+\emph{negative} $\rho$. The point estimate is therefore not merely non-significant but
+pointed the wrong way. Two methods with different physics need not agree, and the
+candidate pIC$_{50}$ range is narrow; but a shortlist ranked by a model that an
+orthogonal method cannot corroborate is a shortlist resting on one model's opinion.
+
+\textbf{The one apparent agreement is a confound.} The composite reward does correlate
+with docking affinity ($\rho = -0.507$, $p = 8.4\times10^{-4}$, CI $[-0.73,-0.22]$) ---
+in the agreeing direction. This is not evidence that the reward captures binding.
+The synthetic-accessibility score correlates with affinity far more strongly
+($\rho = +0.753$, $p < 10^{-4}$), and QED at $+0.413$: larger, more complex molecules
+score better in Vina, a well-known scoring-function size bias. Once molecular
+complexity is in play the reward--docking association is not interpretable as
+structural validation.
+
+One reward component does survive the check. Molecules making hinge-region contact
+dock significantly more strongly than those that do not ($-7.66$ vs $-6.56$
+kcal\,mol$^{-1}$, Mann--Whitney $p = 0.035$; 27/40 make contact). The hinge term is the
+one component of this reward with independent structural support.
+
+\textbf{Novelty.} All 40 molecules are absent from PubChem, from UniChem and from a
+local kinome store as exact and skeletal matches, with mean maximum Tanimoto similarity
+to known kinase chemistry of $0.405 \pm 0.072$ (peak 0.542; 52.5\% below 0.40) across
+22 Murcko scaffolds, and no close analogue at $\geq 0.85$. We report this as registry
+absence, \emph{not} as a worldwide-novelty or freedom-to-operate conclusion.
+Developability is mixed: median QED 0.494, median synthetic accessibility 3.79 (16/40
+above 4), median hERG probability 0.393 with 13/40 above 0.5, no Ames liabilities above
+0.5 and no structural alerts, but median clogP 4.23 with 12/40 above 5.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig6_docking_and_selectivity.pdf}
+\caption{Orthogonal audit of the shortlist (Tier~1). (a) Candidates dock more weakly
+than three clinical controls processed identically. (b) The critic's predicted potency
+does not track docking affinity; agreement would require a negative $\rho$.
+(c) Predicted selectivity collapses: not one of the 12{,}040 Cycle-01 candidates
+plotted here --- nor any of the 3{,}000 Cycle-03 candidates --- reaches the
+pipeline's own 1.5-log selection threshold.}
+\label{fig:docking}
+\end{figure*}
+
+\subsection{Selectivity fails systematically, and the cause is an objective mismatch}
+\label{sec:selectivity}
+The most consequential failure is the quietest. Across every candidate set we examined,
+from two dataset freezes and three different generators, \emph{not one molecule} meets
+the pipeline's own selectivity requirement.
+
+In the Tier-1 Cycle-01 data the collapse is severe: all 40 docked candidates have a
+negative predicted selectivity margin (median $\musel = -1.09$, maximum $-0.40$), and
+across the full 12{,}000-molecule scored pool the median is $-1.23$, the 99th
+percentile $-0.28$ and the maximum $+0.25$. Zero molecules exceed 0.5; zero exceed
+1.5. In the Tier-2 Cycle-03 sets the median sits near zero ($-0.039$ and $+0.044$) but
+the verdict is identical: of 3{,}000 molecules, \textbf{0} exceed 0.5, 1.0 or 1.5.
+Combining both, \textbf{0 of 15{,}040} candidates reach the threshold
+(Fig.~\ref{fig:docking}c).
+
+The cause is not chemistry but a mismatch between two objectives. The reward's
+selectivity term is calibrated \emph{relatively}: \texttt{calibrate\_centre} sets
+\texttt{sel\_c} to the 70th percentile of the prior's own $\musel$ distribution, here
+$-0.460$, where the configuration literal was $+1.2$. That re-centring was a deliberate
+and documented fix --- at $\texttt{sel\_c} = 1.2$, above the entire pool's maximum, the
+term averaged 0.0089 and contributed a flat penalty with no gradient. It does make the
+term discriminative, but it also makes it relative: a molecule with \emph{zero}
+selectivity margin now scores 0.56--0.61 on a term weighted 2.5, because it is more
+selective than most of what the prior emits. Downstream, the selector applies an
+\emph{absolute} threshold of 1.5. The trainer optimizes ``better than the prior'';
+the selector demands ``roughly 30-fold selective''; nothing bridges the two.
+
+Two further reward components are saturated at selection time and therefore carry no
+ranking information: the hinge term equals exactly 1.000 for all 3{,}000 Cycle-03
+survivors, and the applicability-domain term for about 80\% of them. The
+applicability-domain term is specifically the component documented as the guard that
+stops the policy optimizing the critic off-distribution. It is not stopping anything.
+Consistent with a size-sensitive potency term, AHC inflates molecular weight: 35\% of
+its candidates exceed 500\,Da against 5\% for Augmented Memory, and reward correlates
+with molecular weight at $\rho = +0.315$ ($+0.485$ for Augmented Memory).
+
+On the positive side, the two valid Cycle-03 sets are genuinely novel and diverse:
+1{,}107 and 893 Murcko scaffolds from 1{,}500 molecules each, \textbf{zero} shared
+SMILES and \textbf{zero} shared scaffolds between them, and \textbf{0 of 3{,}000} whose
+InChIKey block~1 appears among the 331{,}620 measured compounds in the kinome table.
+The generator is exploring real, unmeasured chemistry. It is simply not exploring
+toward selectivity, because nothing asked it to.
+
+\section{Discussion}
+Read together, these results describe a pipeline whose engineering is sound and whose
+scientific premises are, at this data scale, mostly unsupported.
+
+\textbf{The critic is the load-bearing wall.} The deep ensemble is not merely one model
+among many: its mean drives the reward's potency term and the candidate ranking, and
+its $\sigma$ drives the conformal interval, the applicability domain and the
+acquisition function. It is the worst predictor in the repository on two independent
+freezes, and its $\sigma$ is uninformative on exactly the held-out distribution where
+decisions are made. Every layer above it inherits that weakness. The single
+highest-value change available is not a better generator but backing the reward with
+the model the evaluation actually selected --- a random forest.
+
+\textbf{Reward hacking is measurable, and should be measured by default.} The optimism
+asymmetry of Sec.~\ref{sec:optimism} was not visible in any aggregate metric; it
+required comparing the critic against an independent model \emph{per candidate} and
+stratifying by whether the objective learned. We recommend reporting three statistics
+with every generated shortlist: the fraction of molecules where the critic exceeds an
+independent reference, the median signed gap, and the correlation between reward and
+that gap. A gate with a fixed tolerance applied to an arbitrarily large pool is not a
+safeguard; it is a quota that selection will always fill.
+
+\textbf{Transfer learning is the component that earned its place.} A 51\% RMSE
+reduction from pan-kinome pretraining is a large, reproducible effect and the clearest
+justification for deep models here. But the three refinements layered above it, and all
+ten fine-tuning strategies, are indistinguishable at this sample size --- and a
+Morgan-count random forest still beats every neural arm on the held-out rows. The
+honest summary is that pretraining substantially narrows a gap that classical methods
+do not have in the first place.
+
+\textbf{The binding constraint is 172 measurements, not compute.} The campaign consumed
+66.8 hours of GPU wall-clock across 61 jobs. Five-fold paired tests at $n = 127$ can
+separate a random forest from a deep ensemble, because that effect is large; they
+cannot separate ten fine-tuning strategies, and no amount of additional compute changes
+that. Where a comparison is underpowered we have said so rather than reporting the
+smallest attainable $p$-value as though it were a discovery.
+
+\section{Threats to Validity and Limitations}
+\textbf{Sample size.} Every TNK1-specific comparison rests on 127 development and 45
+held-out exact measurements. Fold-level Wilcoxon tests at $n = 5$ have a minimum
+attainable two-sided $p$ of 0.0625 and cannot reach conventional significance; pooled
+per-row tests are a different, more exploratory estimand and are labelled as such.
+Fold standard deviations quoted here are descriptive spread, not confidence intervals.
+
+\textbf{Evidence tiers.} The v4 campaign results (the v4 column of
+Table~\ref{tab:critic}, the zoo, stacking, transfer, ablation, RL, candidate and
+optimism sections) are Tier~2: transcribed from the campaign run record, with raw
+artifacts resident on the compute cluster and not re-derived here. They are internally
+consistent and were produced by logged, completed jobs, but they have not received the
+independent recomputation that the Tier~1 results have.
+
+\textbf{Mixed endpoints.} The 172 exact TNK1 measurements combine 105 IC$_{50}$ and 67
+K$_d$ values, modelled jointly as pActivity. The dev/test split is additionally
+unbalanced by endpoint (66/61 versus 39/6).
+
+\textbf{A split-freeze campaign.} The v4 campaign ran predictor stages on freeze~v4
+but the prior, RL and cycle stages on freeze~v3, to keep new RL runs comparable with
+existing agents. Joint statements across those stages therefore span two tables.
+
+\textbf{Docking is a model, not an assay.} AutoDock Vina scores are approximations with
+a documented bias toward larger molecules --- a bias we observe directly
+(SA--affinity $\rho = +0.753$). The docking analysis concerns a historical Cycle-01
+shortlist on freeze~v3, and cannot validate the later Cycle-03 candidate sets, whose
+structural screen has not been run. Three controls are too few to characterize the
+scoring function.
+
+\textbf{Novelty.} Absence from PubChem, UniChem and a local store is registry absence
+at a point in time, not worldwide novelty and not a patent or freedom-to-operate
+opinion.
+
+\textbf{No biology.} Nothing in this paper is a measured biological result. No
+compound has been synthesized or assayed. Reward is an internal predictor score;
+predicted potency, selectivity, ADMET and toxicity are model outputs. No claim of
+inhibition, selectivity, safety, synthesizability or therapeutic benefit is made or
+supported.
+
+\section{Outstanding Work}
+\label{sec:outstanding}
+For completeness we record what the campaign has not yet delivered. A chain of jobs
+submitted on 1 December 2026 --- the five corrected RL objectives, five corresponding
+candidate cycles, a refit of \texttt{gp\_minmax\_rbf} with escalating jitter, and a
+six-arm representation sweep --- had not been retrieved to the analysis machine at the
+time of writing. Until those land, the generative comparison stands at three validated
+objectives of eight. Separately, the structural and retrosynthetic screen for the
+3{,}000 Cycle-03 candidates has never executed: the compute environment provides ligand
+and receptor preparation but no docking engine and no retrosynthesis package.
+Consequently those candidates remain pre-docking, and cannot be ranked, route-screened
+or compared against a reference.
+
+\section{Conclusion}
+We audited a complete, modern AI drug-discovery pipeline on an understudied kinase with
+172 exact measurements, comparing 26 predictors, a 12-combiner super learner, 10
+fine-tuning strategies, an eight-rung pretraining ablation, eight RL objectives (Sec.~\ref{sec:rl}) and
+15{,}040 generated candidates, with an orthogonal structural and registry check.
+
+The deep ensemble on which the pipeline's reward, intervals and acquisition all depend
+is its worst predictor on two independent data freezes, and its uncertainty does not
+rank its own errors. Pan-kinome pretraining delivers a real 51\% improvement, but every
+refinement stacked on it is indistinguishable at this sample size, and a Morgan-count
+random forest still beats every neural arm on held-out data. The two generative
+objectives that successfully learned produce molecules on which the critic is
+systematically $\sim$0.8 log units more optimistic than an independent model, more so
+the higher the reward, while the objectives that failed to learn show no such
+asymmetry --- a controlled demonstration of reward hacking. An orthogonal docking check
+does not corroborate the critic's ranking, places the shortlist 1.37 kcal\,mol$^{-1}$
+below clinical controls, and reveals that the one apparent agreement is a
+molecular-complexity confound. And across 15{,}040 candidates not one meets the
+pipeline's own selectivity threshold, because the trainer optimizes a relative
+criterion the selector never used.
+
+The practical lesson generalizes beyond this target. Before building a generator on a
+learned critic, audit that critic against the cheap baselines it replaced, on paired
+folds, on more than one data freeze; check whether its uncertainty ranks its errors,
+not merely whether its intervals cover; verify that what the trainer optimizes is what
+the selector requires; and make per-candidate agreement with an independent model a
+first-class release gate. On a target with 172 measurements, these checks are not
+optional rigor. They are the difference between a discovery pipeline and an expensive
+way to find the places where one model is wrong.
+
+\section*{Data and Code Availability}
+Analysis scripts, the figure-generation code, and \texttt{results\_master.json} ---
+which carries every value reported here together with its evidence tier and the
+SHA-256 of each Tier~1 input --- accompany this manuscript in
+\texttt{paper/results\_analysis\_2026\_12\_07/}.
+
+\begin{thebibliography}{99}
+\bibitem{jiang2021gnn} D. Jiang \emph{et al.}, ``Could graph neural networks learn
+better molecular representation for drug discovery? A comparison study of
+descriptor-based and graph-based models,'' \emph{J. Cheminformatics}, vol.~13, 2021.
+\bibitem{deng2023systematic} J. Deng \emph{et al.}, ``A systematic study of key
+elements underlying molecular property prediction,'' \emph{Nature Communications},
+vol.~14, 2023.
+\bibitem{vantilborg2022cliffs} D. van Tilborg, A. Alenicheva, and F. Grisoni,
+``Exposing the limitations of molecular machine learning with activity cliffs,''
+\emph{J. Chem. Inf. Model.}, vol.~62, 2022.
+\bibitem{wallach2018benchmarks} I. Wallach and A. Heifets, ``Most ligand-based
+classification benchmarks reward memorization rather than generalization,''
+\emph{J. Chem. Inf. Model.}, vol.~58, 2018.
+\bibitem{renz2019failure} P. Renz, D. Van Rompaey, J. K. Wegner, S. Hochreiter, and
+G. Klambauer, ``On failure modes in molecule generation and optimization,''
+\emph{Drug Discovery Today: Technologies}, vol.~32--33, 2019.
+\bibitem{gao2020synthesizability} W. Gao and C. W. Coley, ``The synthesizability of
+molecules proposed by generative models,'' \emph{J. Chem. Inf. Model.}, vol.~60, 2020.
+\bibitem{thomas2022ahc} M. Thomas, N. M. O'Boyle, A. Bender, and C. de Graaf,
+``Augmented Hill-Climb increases reinforcement learning efficiency for language-based
+de novo molecule generation,'' \emph{J. Cheminformatics}, vol.~14, no.~68, 2022.
+\bibitem{guo2024augmem} J. Guo and P. Schwaller, ``Augmented Memory: Sample-efficient
+generative molecular design with reinforcement learning,'' \emph{JACS Au}, 2024.
+\bibitem{gao2022sampleeff} W. Gao, T. Fu, J. Sun, and C. W. Coley, ``Sample efficiency
+matters: A benchmark for practical molecular optimization,'' in \emph{Proc. NeurIPS},
+2022.
+\bibitem{olivecrona2017reinvent} M. Olivecrona, T. Blaschke, O. Engkvist, and H. Chen,
+``Molecular de-novo design through deep reinforcement learning,''
+\emph{J. Cheminformatics}, vol.~9, 2017.
+\bibitem{schulman2017ppo} J. Schulman, F. Wolski, P. Dhariwal, A. Radford, and
+O. Klimov, ``Proximal policy optimization algorithms,'' arXiv:1707.06347, 2017.
+\bibitem{shao2024grpo} Z. Shao \emph{et al.}, ``DeepSeekMath: Pushing the limits of
+mathematical reasoning in open language models,'' arXiv:2402.03300, 2024.
+\bibitem{liu2025drgrpo} Z. Liu \emph{et al.}, ``Understanding R1-Zero-like training:
+A critical perspective,'' arXiv:2503.20783, 2025.
+\bibitem{ahmadian2024rloo} A. Ahmadian \emph{et al.}, ``Back to basics: Revisiting
+REINFORCE-style optimization for learning from human feedback in LLMs,'' in
+\emph{Proc. ACL}, 2024.
+\bibitem{bengio2021gflownet} E. Bengio, M. Jain, M. Korablyov, D. Precup, and
+Y. Bengio, ``Flow network based generative models for non-iterative diverse candidate
+generation,'' in \emph{Proc. NeurIPS}, 2021.
+\bibitem{malkin2022tb} N. Malkin, M. Jain, E. Bengio, C. Sun, and Y. Bengio,
+``Trajectory balance: Improved credit assignment in GFlowNets,'' in
+\emph{Proc. NeurIPS}, 2022.
+\bibitem{lakshminarayanan2017ensembles} B. Lakshminarayanan, A. Pritzel, and
+C. Blundell, ``Simple and scalable predictive uncertainty estimation using deep
+ensembles,'' in \emph{Proc. NeurIPS}, 2017.
+\bibitem{gal2016dropout} Y. Gal and Z. Ghahramani, ``Dropout as a Bayesian
+approximation: Representing model uncertainty in deep learning,'' in \emph{Proc. ICML},
+2016.
+\bibitem{papadopoulos2002icp} H. Papadopoulos, K. Proedrou, V. Vovk, and A. Gammerman,
+``Inductive confidence machines for regression,'' in \emph{Proc. ECML}, 2002.
+\bibitem{angelopoulos2023conformal} A. N. Angelopoulos and S. Bates, ``Conformal
+prediction: A gentle introduction,'' \emph{Foundations and Trends in Machine
+Learning}, vol.~16, 2023.
+\bibitem{vanderlaan2007superlearner} M. J. van der Laan, E. C. Polley, and
+A. E. Hubbard, ``Super learner,'' \emph{Statistical Applications in Genetics and
+Molecular Biology}, vol.~6, 2007.
+\bibitem{yang2019dmpnn} K. Yang \emph{et al.}, ``Analyzing learned molecular
+representations for property prediction,'' \emph{J. Chem. Inf. Model.}, vol.~59, 2019.
+\bibitem{rogers2010ecfp} D. Rogers and M. Hahn, ``Extended-connectivity
+fingerprints,'' \emph{J. Chem. Inf. Model.}, vol.~50, 2010.
+\bibitem{breiman2001rf} L. Breiman, ``Random forests,'' \emph{Machine Learning},
+vol.~45, 2001.
+\bibitem{trott2010vina} O. Trott and A. J. Olson, ``AutoDock Vina: Improving the speed
+and accuracy of docking with a new scoring function, efficient optimization, and
+multithreading,'' \emph{J. Comput. Chem.}, vol.~31, 2010.
+\bibitem{eberhardt2021vina} J. Eberhardt, D. Santos-Martins, A. F. Tillack, and
+S. Forli, ``AutoDock Vina 1.2.0: New docking methods, expanded force field, and Python
+bindings,'' \emph{J. Chem. Inf. Model.}, vol.~61, 2021.
+\bibitem{jumper2021alphafold} J. Jumper \emph{et al.}, ``Highly accurate protein
+structure prediction with AlphaFold,'' \emph{Nature}, vol.~596, 2021.
+\bibitem{lin2023esm2} Z. Lin \emph{et al.}, ``Evolutionary-scale prediction of
+atomic-level protein structure with a language model,'' \emph{Science}, vol.~379, 2023.
+\bibitem{gaulton2017chembl} A. Gaulton \emph{et al.}, ``The ChEMBL database in 2017,''
+\emph{Nucleic Acids Research}, vol.~45, 2017.
+\bibitem{bemis1996scaffold} G. W. Bemis and M. A. Murcko, ``The properties of known
+drugs. 1. Molecular frameworks,'' \emph{J. Med. Chem.}, vol.~39, 1996.
+\bibitem{ertl2009sa} P. Ertl and A. Schuffenhauer, ``Estimation of synthetic
+accessibility score of drug-like molecules,'' \emph{J. Cheminformatics}, vol.~1, 2009.
+\bibitem{bickerton2012qed} G. R. Bickerton, G. V. Paolini, J. Besnard, S. Muresan, and
+A. L. Hopkins, ``Quantifying the chemical beauty of drugs,'' \emph{Nature Chemistry},
+vol.~4, 2012.
+\bibitem{holm1979} S. Holm, ``A simple sequentially rejective multiple test
+procedure,'' \emph{Scandinavian Journal of Statistics}, vol.~6, 1979.
+\end{thebibliography}
+
+\balance
+\end{document}

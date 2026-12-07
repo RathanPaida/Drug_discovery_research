@@ -1,0 +1,61 @@
+TNK1 PIPELINE RESULTS ANALYSIS
+Completed manuscript review: 4 December 2026
+Evidence cutoff retained: 2 December 2026
+
+MAIN FINDINGS
+
+1. The random forest is the strongest directly audited predictor.
+Across five matching development folds, mean RMSE was 0.675 for RF and
+0.954 for the production deep ensemble, a 29.2% reduction. Mean Spearman
+correlation was 0.686 versus 0.501. RF won all five RMSE folds. The exact
+two-sided fold Wilcoxon p-value is 0.0625, so conventional significance at
+0.05 is not established. Pooled-row statistics are separate estimands.
+
+2. Better coverage did not improve the held-out uncertainty ranking.
+Temperature scaling increased Gaussian 90% coverage from 37/45 to 40/45,
+while error-SD Spearman stayed at -0.021. These are Gaussian intervals,
+not the separate conformal intervals. Development OOF error-SD correlation
+was +0.354, so uncertainty should not be called universally uninformative.
+
+3. Reward optimization is demonstrated; biological discovery is not.
+The archived single-seed DAP run raised internal reward from a prior
+baseline of 0.07432 to 0.54096 over its final ten steps (7.28 times).
+The archived final candidate table is empty. The later Cycle 03 report
+describes two sets of 1,500 candidates, but none has a predicted selectivity
+margin above 0.5 log units. Neither result establishes measured inhibition,
+selectivity, safety, synthesizability, or therapeutic benefit.
+
+4. The later campaign is secondary evidence in this paper.
+The locally available raw HPC outputs are version 3 from November 2026.
+The Cycle 03 report contains later predictor and candidate summaries, but
+their raw artifacts were not retrieved. Jobs listed as queued on 1 December
+are not treated as completed. No current HPC status is claimed.
+
+IMPORTANT CORRECTIONS FROM THE OLDER PAPER
+
+- Use pActivity: the 172 exact TNK1 measurements mix 105 IC50 and 67 Kd.
+- Production code uses D-MPNN plus concatenated features, not cross-attention.
+- The configured Q05397 off-target is PTK2/FAK, not PYK2.
+- Different dataset freezes reuse target evidence; they are not independent
+  biological validation cohorts.
+- A0 versus A5 compares entire recipes, not pretraining alone.
+- Ensemble-GP disagreement is model disagreement, not measured critic error.
+- Exclude quarantined algorithm runs from algorithm comparisons.
+- Local-table absence is not worldwide novelty or a patent conclusion.
+- Historical Cycle 01 docking cannot validate later candidate sets.
+
+DELIVERABLES
+
+TNK1_pipeline_research_paper.docx: editable research manuscript.
+TNK1_pipeline_research_paper.pdf: visually checked reading copy.
+audit_local/verified_metrics.json: computed metrics and input SHA256 hashes.
+audit_local/recompute_metrics.py: reproducible analysis of saved results.
+audit_local/make_figures.py: publication figure generation.
+methods_audit.txt: implementation and evidence review.
+manuscript_content.json: structured editable manuscript source.
+
+The paper is suitable for scientific review as a retrospective computational
+study. Submission still requires author/affiliation confirmation, journal
+formatting, and any required funding, contribution, and disclosure statements.
+No affiliations, funding, laboratory experiments, or publication acceptance
+have been invented.

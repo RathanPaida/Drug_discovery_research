@@ -1,0 +1,625 @@
+{
+  "title": "Predictive reliability and reward alignment in low data TNK1 molecular design",
+  "author": "Rathan Paida",
+  "pages": [
+    [
+      {
+        "kind": "title",
+        "text": "Predictive reliability and reward alignment in low data TNK1 molecular design"
+      },
+      {
+        "kind": "author",
+        "text": "Rathan Paida"
+      },
+      {
+        "kind": "h1",
+        "text": "Abstract"
+      },
+      {
+        "kind": "p",
+        "text": "Generative molecular design depends on the reliability of the predictor being optimized. We evaluated a TNK1 discovery pipeline using archived prediction tables, training histories, data partitions, implementation code, and a later campaign report. The directly audited version 3 dataset contained 172 exact TNK1 measurements, partitioned into 127 development and 45 held-out observations, alongside 208 censored observations. Across five paired development folds, a random forest achieved mean RMSE 0.675 and Spearman correlation 0.686, compared with 0.954 and 0.501 for the deep ensemble used by the generative reward. The forest reduced mean fold RMSE by 29.2% and had lower RMSE in every fold; the exact two-sided paired Wilcoxon test nevertheless gave p = 0.0625. On the fixed held-out set, ensemble uncertainty had error-rank correlation -0.021 despite temperature scaling increasing Gaussian 90% interval coverage from 82.2% to 88.9%. A single reinforcement-learning run increased its internal reward 7.28-fold relative to the sampled prior, while the archived downstream candidate table contained no survivors. A subsequent Cycle 03 report described 3,000 candidates from two valid generators, none with predicted selectivity margin above 0.5 log units. These later results are identified separately from directly recomputed evidence. The findings favor stronger baseline evaluation, explicit calibration semantics, and reward alignment before prospective validation. They do not establish biological activity, selectivity, or therapeutic benefit of generated compounds."
+      },
+      {
+        "kind": "p",
+        "text": "Keywords: TNK1; molecular property prediction; reinforcement learning; scaffold evaluation; uncertainty calibration; reproducibility."
+      },
+      {
+        "kind": "h1",
+        "text": "1 Introduction"
+      },
+      {
+        "kind": "p",
+        "text": "Tyrosine kinase non-receptor 1 (TNK1) has experimentally documented regulatory and oncogenic functions in specific biological models [1]. This motivates target-focused molecular discovery, while leaving computational predictions distinct from evidence that a proposed compound inhibits TNK1. The limited number of direct target measurements makes this project a useful test of whether a complex prediction and generation pipeline provides advantages over established molecular baselines."
+      },
+      {
+        "kind": "p",
+        "text": "Molecular benchmarks show why representation, partition design, and model selection require explicit evaluation [2,3]. In a generative pipeline these choices matter twice: prediction error affects retrospective performance, and optimization can preferentially explore regions where the chosen predictor is optimistic. We examine three questions: which predictor performs best on the available TNK1 observations; whether estimated uncertainty ranks prediction errors; and whether increased molecular-design reward corresponds to independently supported candidate quality."
+      }
+    ],
+    [
+      {
+        "kind": "h1",
+        "text": "2 Materials and methods"
+      },
+      {
+        "kind": "h2",
+        "text": "2.1 Evidence scope and provenance"
+      },
+      {
+        "kind": "p",
+        "text": "This study is a retrospective analysis of existing computational runs, with an artifact cutoff of 2 December 2026. Primary quantitative evidence comes from archived version 3 CSV and JSON outputs in TO_RUN_ON_GPU/results_hpc/runs, together with the corresponding local frozen dataset and split files. We recomputed summary metrics and checked joins by compound identifier and fold. Input hashes and analysis scripts accompany the manuscript. No model retraining or new biological assays were performed for this analysis."
+      },
+      {
+        "kind": "p",
+        "text": "The later Cycle 03 evidence is a dated campaign report last updated on 1 December 2026. It describes predictor stages on version 4 and generation stages on version 3, and records corrected jobs queued after the earlier results. Its numerical tables are treated as reported results rather than independently reproduced measurements. Queued work is not evidence of successful completion. Historical Cycle 01 docking and registry claims are not transferred to these later candidates."
+      },
+      {
+        "kind": "table",
+        "caption": "Table 1. Evidence populations and their interpretation.",
+        "headers": [
+          "Evidence",
+          "Population",
+          "Use in this study"
+        ],
+        "rows": [
+          [
+            "Version 3 paired critic outputs",
+            "127 exact rows; five folds",
+            "Direct recomputation of model comparisons"
+          ],
+          [
+            "Version 3 fixed test outputs",
+            "45 exact rows; one test split",
+            "Archived prediction and uncertainty summaries"
+          ],
+          [
+            "Version 3 RL history",
+            "1,000 steps; seed 42",
+            "Within-run reward and validity diagnostics"
+          ],
+          [
+            "Cycle 03 campaign report",
+            "Version 4 predictors; version 3 generation",
+            "Secondary campaign findings with explicit provenance"
+          ]
+        ],
+        "note": "These populations are not independent replications of TNK1 biology.",
+        "widths": [
+          1.85,
+          1.8,
+          3.06
+        ]
+      },
+      {
+        "kind": "h2",
+        "text": "2.2 Target data and partitioning"
+      },
+      {
+        "kind": "p",
+        "text": "The audited version 3 frozen table contains 1,103,498 measurement rows across 448 target identifiers and 331,620 compound connectivity keys. Within TNK1 there are 380 compounds: 172 exact measurements and 208 censored observations. The exact measurements comprise 105 IC50 and 67 Kd endpoints. We therefore describe the modeled response as pActivity, calculated as 9 - log10(value in nM), rather than uniformly calling it pIC50. These assay types are related but not interchangeable biological quantities."
+      },
+      {
+        "kind": "p",
+        "text": "The saved scaffold partition contains 304 development and 76 test compound keys, yielding 127 and 45 exact observations, respectively. Exact development rows comprise 66 IC50 and 61 Kd measurements; test rows comprise 39 IC50 and six Kd measurements. No development/test compound-key or Murcko-scaffold overlap was found in this target partition. The different assay composition is relevant when comparing development and test performance."
+      },
+      {
+        "kind": "p",
+        "text": "These checks establish separation within the TNK1 partition. They do not establish a wholly inductive representation pipeline: current descriptor-scaler construction can use unlabeled structures from the complete frozen table, and pretraining excludes held-out compound identities across tasks rather than all related scaffolds. The manuscript consequently makes no claim of complete scaffold exclusion throughout kinome pretraining."
+      }
+    ],
+    [
+      {
+        "kind": "h2",
+        "text": "2.3 Predictors and neural architecture"
+      },
+      {
+        "kind": "p",
+        "text": "The paired critic benchmark compares a deep ensemble, random forest (RF), gradient-boosted trees (XGB), and nearest neighbors (kNN) on matching outer-fold observations. In this benchmark the RF and XGB inputs combine Morgan count fingerprints, scaled RDKit descriptors, and assay-type indicators; kNN uses fingerprints. The paired RF uses max_features = 0.3 and min_samples_leaf = 1. The separately tuned fixed-test RF uses min_samples_leaf = 3. Thus the two RF tables describe different fitted configurations and evaluation populations."
+      },
+      {
+        "kind": "p",
+        "text": "The production neural code uses a directed message-passing molecular encoder with hidden dimension 300 and depth three. Its molecular embedding is concatenated with 200 descriptors, a 128-dimensional projection of protein features, and three assay indicators. Protein features combine a 1,280-dimensional ESM representation and a 425-dimensional KLIFS encoding. A 631-to-512-to-256-to-2 multilayer perceptron outputs a mean and log variance, using ReLU activations and dropout 0.2. The implementation does not use ligand-protein cross-attention. The final ensemble has ten members; the out-of-fold ensembles have five members."
+      },
+      {
+        "kind": "h2",
+        "text": "2.4 Metrics and statistical interpretation"
+      },
+      {
+        "kind": "p",
+        "text": "For exact measurements we evaluate RMSE, mean absolute error, Spearman rank correlation, and Pearson correlation. The main paired results are unweighted means of the five saved fold metrics. We also calculate metrics after pooling the 127 out-of-fold predictions; these are different estimands and are identified separately. Fold standard deviations describe variability across the saved partitions, not confidence intervals."
+      },
+      {
+        "kind": "p",
+        "text": "Paired two-sided Wilcoxon signed-rank tests are reported for fold RMSE and Spearman differences. With five nonzero paired differences, even unanimous direction yields a minimum exact two-sided p-value of 0.0625. Shared training data and chemical relatedness further limit an independence interpretation. Per-row tests are exploratory because observations within scaffolds and predictions from overlapping training folds can be dependent. Repeated seeds and repeated folds are not counted as new independent datasets [4]."
+      },
+      {
+        "kind": "h2",
+        "text": "2.5 Uncertainty and interval definitions"
+      },
+      {
+        "kind": "p",
+        "text": "We distinguish uncertainty ranking from interval coverage [5]. Uncertainty ranking is the Spearman correlation between absolute residuals and predicted standard deviations. The recorded cov90 metric checks |y - mean| <= 1.645 x standard deviation. For the calibrated ensemble it uses temperature-scaled standard deviation, so the recorded quantity is Gaussian interval coverage, not empirical coverage of a conformal interval."
+      },
+      {
+        "kind": "p",
+        "text": "The calibrator splits 127 pooled out-of-fold residuals into 63 observations for a scale factor and 64 for a residual quantile. Recalculation gives temperature 1.1312 and quantile 1.8935, with interval half-width multiplier 2.1419 on raw standard deviation. This construction uses cross-fitted residuals and changes ensemble size at deployment. It is not a textbook split-conformal experiment, and no finite-sample coverage guarantee is asserted for adaptively generated compounds [6,9]. A positive constant rescales uncertainty without changing its rank correlation with error."
+      }
+    ],
+    [
+      {
+        "kind": "h1",
+        "text": "3 Results"
+      },
+      {
+        "kind": "h2",
+        "text": "3.1 Classical predictors outperform the production ensemble"
+      },
+      {
+        "kind": "table",
+        "caption": "Table 2. Directly recomputed version 3 paired development results.",
+        "headers": [
+          "Model",
+          "Mean fold RMSE",
+          "Mean fold MAE",
+          "Mean fold Spearman"
+        ],
+        "rows": [
+          [
+            "Random forest",
+            "0.675",
+            "0.507",
+            "0.686"
+          ],
+          [
+            "XGB",
+            "0.696",
+            "0.517",
+            "0.683"
+          ],
+          [
+            "kNN",
+            "0.793",
+            "0.580",
+            "0.589"
+          ],
+          [
+            "Deep ensemble",
+            "0.954",
+            "0.693",
+            "0.501"
+          ]
+        ],
+        "note": "Five matching outer folds cover 127 exact TNK1 observations. Errors are in pActivity units.",
+        "widths": [
+          2.0,
+          1.55,
+          1.55,
+          1.61
+        ]
+      },
+      {
+        "kind": "p",
+        "text": "RF reduced mean fold RMSE by 0.279 pActivity units, or 29.2%, relative to the ensemble. It had lower RMSE in all five folds and higher Spearman correlation in four. The paired fold tests gave p = 0.0625 for RMSE and p = 0.125 for Spearman. These results show consistent numerical superiority in the observed partitions, without meeting a two-sided 0.05 significance threshold."
+      },
+      {
+        "kind": "figure",
+        "path": "audit_local/figures/figure1_v3_paired_predictor_evaluation.png",
+        "caption": "Figure 1. Predictor performance on the same five version 3 outer folds. Lines connect matching folds across models; diamonds show unweighted fold means. The visualization shows paired direction and fold heterogeneity rather than inferential confidence intervals."
+      },
+      {
+        "kind": "p",
+        "text": "Pooling the saved out-of-fold observations gives RF RMSE 0.669 and ensemble RMSE 0.950; pooled Spearman values are 0.684 and 0.476. RF reduces pooled mean absolute error by 0.188. An exploratory per-row signed-rank test gives p = 0.000860, but this smaller number should not substitute for the dependence-aware interpretation of the fold comparison. On the separate 45-row test partition, the tuned RF achieves RMSE 0.439 and Spearman 0.628, compared with 0.672 and 0.176 for the final ensemble."
+      }
+    ],
+    [
+      {
+        "kind": "h2",
+        "text": "3.2 Calibration improves coverage without improving error ranking"
+      },
+      {
+        "kind": "table",
+        "caption": "Table 3. Archived version 3 diagnostics on the fixed 45-row test set.",
+        "headers": [
+          "Predictor",
+          "RMSE",
+          "Gaussian 90% coverage",
+          "Error-SD Spearman"
+        ],
+        "rows": [
+          [
+            "Ensemble raw",
+            "0.672",
+            "82.2% (37/45)",
+            "-0.021"
+          ],
+          [
+            "Ensemble scaled",
+            "0.672",
+            "88.9% (40/45)",
+            "-0.021"
+          ],
+          [
+            "MC dropout",
+            "0.554",
+            "77.8% (35/45)",
+            "-0.142"
+          ],
+          [
+            "Random forest",
+            "0.439",
+            "84.4%",
+            "0.258"
+          ],
+          [
+            "Tanimoto GP",
+            "0.474",
+            "86.7% (39/45)",
+            "0.283"
+          ]
+        ],
+        "note": "RF values are means across five fitted seeds on this same test set. Coverage uses 1.645 times the respective standard deviation; it is not measured coverage of the separately defined conformal intervals.",
+        "widths": [
+          2.1,
+          0.8,
+          2.0,
+          1.81
+        ]
+      },
+      {
+        "kind": "p",
+        "text": "Temperature scaling increases the ensemble mean standard deviation from 0.568 to 0.642 and lowers Gaussian negative log likelihood from 0.944 to 0.933. Its point predictions and error ordering are unchanged. Coverage approaching 90% therefore does not establish that uncertain molecules are those with the largest errors. With only 45 observations, coverage estimates are also coarse: one outcome changes the observed fraction by 2.22 percentage points."
+      },
+      {
+        "kind": "p",
+        "text": "This limitation is population-specific. In the 127 out-of-fold development observations, total ensemble standard deviation has error-rank correlation +0.354, and epistemic standard deviation has correlation +0.286. The negative fixed-test correlation cannot support a universal claim that the ensemble uncertainty contains no information. It instead indicates that favorable development diagnostics did not persist in this held-out population."
+      },
+      {
+        "kind": "h2",
+        "text": "3.3 Internal reward improves but does not validate candidates"
+      },
+      {
+        "kind": "p",
+        "text": "The archived version 3 generator uses a SMILES policy and an augmented-likelihood objective, with 1,000 optimization steps, batch size 128, reward coefficient 120, learning rate 0.0001, and seed 42. Reinforcement learning for molecular design can concentrate a policy on a scoring function [7], so these diagnostics establish optimization behavior rather than experimental efficacy."
+      },
+      {
+        "kind": "p",
+        "text": "The sampled prior baseline has mean reward 0.07432 over 2,000 samples. The mean of the last ten training steps is 0.54096, a 7.28-fold increase. Final-window validity averages 98.2%, uniqueness 97.2%, and scaffold count 120.7 per batch. These are repeated batches from one training trajectory, not independent runs. The best-molecule archive contains 100 unique saved SMILES, whereas the downstream candidates_pre_docking table is empty."
+      },
+      {
+        "kind": "p",
+        "text": "The version 3 report attributes the empty downstream set to rejection of 89 sampled unique molecules by an ensemble-versus-GP disagreement gate, with gaps of 1.18-2.37 log units against a tolerance of 1.0. The empty output is directly verified; those upstream funnel counts are report-derived. Neither reward improvement nor rejection by a second model identifies the true biological activity of any molecule."
+      }
+    ],
+    [
+      {
+        "kind": "figure",
+        "path": "audit_local/figures/figure2_v3_dap_reward_trajectory.png",
+        "caption": "Figure 2. Internal reward during the archived version 3 generative run. The thin trajectory shows batch means and the smoothed line a trailing 50-step average. The baseline comes from a separate sample of the prior. This is a single seed-42 run and does not measure experimental potency."
+      },
+      {
+        "kind": "h2",
+        "text": "3.4 The later campaign reports the same predictor ordering"
+      },
+      {
+        "kind": "p",
+        "text": "Cycle 03 reports version 4 mean-fold RF RMSE 0.671 and Spearman 0.689, compared with ensemble RMSE 0.913 and Spearman 0.446. It records the ensemble as worst by RMSE in all five paired folds. This agrees directionally with the directly audited version 3 outputs, but it is not an independent biological replication: the evaluation still relies on the small TNK1 evidence base, and the later raw prediction tables were not available in the local archived result bundle used for recomputation."
+      },
+      {
+        "kind": "table",
+        "caption": "Table 4. Selected Cycle 03 model-selection results as reported.",
+        "headers": [
+          "Evaluation",
+          "Reported result",
+          "Interpretation"
+        ],
+        "rows": [
+          [
+            "Model zoo",
+            "SVR combination: rho 0.690; RF fingerprints: 0.679",
+            "25 successful models from 26 planned; 50 evaluations"
+          ],
+          [
+            "Discrete super learner",
+            "Selected single RF; CV risk -0.70639",
+            "Best trimmed-mean stack: -0.70574"
+          ],
+          [
+            "Fine-tuning strategies",
+            "Ten strategies; rho 0.652-0.677",
+            "All nine Holm-adjusted comparisons against L2-SP: p = 1.0"
+          ],
+          [
+            "Recipe comparison",
+            "Scratch A0 RMSE 1.144; pretrained A5 0.560",
+            "Observed reduction 51.0%; multiple recipe changes"
+          ],
+          [
+            "Additional refinements",
+            "A6 RMSE 0.591; full A7 0.587",
+            "No observed RMSE improvement over A5"
+          ]
+        ],
+        "note": "Source: Cycle 03 report, sections 3.1-3.5. These values are transcribed report evidence, not a reanalysis of the missing later raw tables.",
+        "widths": [
+          1.5,
+          2.45,
+          2.76
+        ]
+      },
+      {
+        "kind": "p",
+        "text": "The selected RF narrowly outranks the best stack by the reported cross-validation criterion. This is a model-selection outcome, not a guarantee that the selected member will outperform every stack on future data. The fine-tuning tests likewise show no detected difference; adjusted p = 1.0 does not establish equivalence. The A0-to-A5 reduction compares different training and architecture recipes, so it cannot isolate a causal effect of pretraining alone. Arms labeled zero-shot in the pipeline have no subsequent TNK1 fine-tuning but can include TNK1 development data during kinome training; they are not unseen-target evaluations."
+      }
+    ],
+    [
+      {
+        "kind": "h2",
+        "text": "3.5 Candidate reward and selectivity remain misaligned"
+      },
+      {
+        "kind": "p",
+        "text": "The Cycle 03 report identifies DAP, Augmented Memory, and augmented hill climbing (AHC) as the three valid generative runs at its cutoff. Augmented Memory is an established strategy for reusing scoring information during molecular optimization [8]. The other five objective results were quarantined because of numerical-scaling defects or collapse, and the report records their corrected reruns as queued. We exclude the quarantined outputs from algorithm-ranking claims."
+      },
+      {
+        "kind": "table",
+        "caption": "Table 5. Reported Cycle 03 shortlists from two valid generators.",
+        "headers": [
+          "Quantity",
+          "Augmented Memory",
+          "AHC"
+        ],
+        "rows": [
+          [
+            "Candidates",
+            "1,500",
+            "1,500"
+          ],
+          [
+            "Murcko scaffolds",
+            "1,107",
+            "893"
+          ],
+          [
+            "Median internal reward",
+            "0.755",
+            "0.801"
+          ],
+          [
+            "Median predicted pActivity",
+            "7.232",
+            "7.743"
+          ],
+          [
+            "Median predicted selectivity margin",
+            "-0.039",
+            "+0.044"
+          ],
+          [
+            "Margin above 0.5 log units",
+            "0 / 1,500",
+            "0 / 1,500"
+          ],
+          [
+            "Median signed ensemble-GP gap",
+            "+0.788",
+            "+0.821"
+          ],
+          [
+            "Ensemble prediction above GP",
+            "98.7%",
+            "99.5%"
+          ],
+          [
+            "Reward versus absolute gap Pearson r",
+            "+0.618",
+            "+0.316"
+          ],
+          [
+            "Molecular weight above 500 Da",
+            "79 / 1,500",
+            "526 / 1,500"
+          ]
+        ],
+        "note": "Source: Cycle 03 report, sections 3.6-3.7. These are model outputs on selected survivors, not biochemical observations.",
+        "widths": [
+          3.2,
+          1.755,
+          1.755
+        ]
+      },
+      {
+        "kind": "p",
+        "text": "Selectivity is defined by predicted target pActivity minus the highest predicted activity across the configured off-target panel: TNK2/ACK1, SRC, ABL1, LCK, PTK2/FAK, EGFR, KDR, and FLT3. The report describes calibration of the reward selectivity center to -0.460, the prior distribution's 70th percentile, while the downstream exploitation criterion is +1.5 log units. A margin of 1.5 would correspond to approximately 31.6-fold concentration separation only for comparable endpoints. A relative improvement over the prior need not satisfy this absolute selectivity requirement."
+      },
+      {
+        "kind": "p",
+        "text": "The two reported candidate sets therefore support chemical generation and internal score optimization, but do not support a selective-TNK1-inhibitor claim. Their ensemble-versus-GP asymmetry is consistent with optimization toward model-dependent optimism. It is not measured prediction error: either predictor may be wrong, and both rely on related training evidence. Correlations are calculated after a disagreement gate, which also restricts the observed distribution. Tightening the tolerance from 1.0 to 0.5 is reported to retain 288 and 206 candidates, respectively, a sensitivity analysis rather than an experimentally validated threshold."
+      },
+      {
+        "kind": "p",
+        "text": "The report finds no connectivity-key overlap with its measured kinome table for these 3,000 candidates. That supports absence from that particular measured table only. It does not establish worldwide novelty or freedom to operate. Registry checking, route screening, and the final docking campaign were not completed at the report cutoff, and no wet-lab activity or selectivity measurements are included."
+      }
+    ],
+    [
+      {
+        "kind": "h1",
+        "text": "4 Discussion"
+      },
+      {
+        "kind": "h2",
+        "text": "4.1 Predictor selection is a prerequisite for generative interpretation"
+      },
+      {
+        "kind": "p",
+        "text": "The directly audited data favor classical predictors over the production ensemble at this target-data scale. This conclusion is specific to the recorded models, features, partitions, and optimization settings; it is not a general rejection of transfer learning or neural molecular models. The practical concern is that the generator was rewarded using a predictor that performed worse than available alternatives on matched target observations. Improvements in its scoring function should therefore be interpreted alongside independent prediction diagnostics."
+      },
+      {
+        "kind": "p",
+        "text": "The later model-zoo report offers a consistent engineering implication: start from the validated strongest simple predictor, then retain added components only when their benefit is demonstrated on an appropriate evaluation. Switching the reward predictor would create a new campaign and should not be mixed into the existing algorithm comparison. The near tie between RF and a stack also cautions against presenting small selection-score differences as robust generalization improvements [4]."
+      },
+      {
+        "kind": "h2",
+        "text": "4.2 Coverage and useful uncertainty answer different questions"
+      },
+      {
+        "kind": "p",
+        "text": "A global scale factor can improve average interval coverage while leaving every uncertainty ranking unchanged. The version 3 ensemble illustrates this directly: its held-out Gaussian coverage rises, but its error-SD correlation remains -0.021. Conversely, its positive development error-SD correlation shows that reliability changes across evaluation populations. Reporting only a calibrated coverage percentage obscures both facts. Future evaluations should jointly report coverage, width, error ranking, and performance stratified by scaffold distance and endpoint."
+      },
+      {
+        "kind": "p",
+        "text": "The saved calibrator also differs from the interpretation given in earlier project summaries. The cov90 table is a Gaussian diagnostic, whereas a separate residual quantile defines another interval. Ordinary conformal guarantees depend on the calibration procedure and distributional assumptions, and model-directed candidate generation changes the sampling distribution [6,9]. Neither the calibration-subset coverage nor the held-out Gaussian percentage can be promoted to a guaranteed coverage statement for generated molecules."
+      },
+      {
+        "kind": "h2",
+        "text": "4.3 Reward design must match the scientific criterion"
+      },
+      {
+        "kind": "p",
+        "text": "The Cycle 03 report reveals a mismatch between relative reward shaping and an absolute selectivity target. Recentring a reward can restore gradients when all prior molecules score poorly, but it changes what a high score means. If the scientific requirement is target preference across an off-target panel, the reward and candidate-selection reports should expose the absolute margin, its uncertainty, and assay comparability. A high composite reward should not hide failure of that requirement."
+      },
+      {
+        "kind": "p",
+        "text": "Model disagreement is a useful alarm, but it is not an independent biological oracle. The observed positive ensemble-GP gap in optimized candidates is a reason to prioritize discriminating measurements and alternative predictor checks. It does not prove which model estimates the true affinity. Likewise, syntactically valid SMILES, scaffold diversity, and lack of overlap with a local table are distinct properties, none of which establishes synthesizability, safety, or therapeutic effectiveness."
+      },
+      {
+        "kind": "h2",
+        "text": "4.4 Provenance is part of scientific validity"
+      },
+      {
+        "kind": "p",
+        "text": "The later campaign report documents skipped corrected jobs caused by stage records that did not distinguish algorithm variants. It also records different data freezes for predictor evaluation and generation. These are scientific reporting issues because stale outputs can be mistaken for new experiments. An appropriate final result package should bind each result to the dataset hash, configuration, code revision, model checkpoint, seed, and stage variant, and preserve the realized candidate funnel instead of inferring it from a success exit code."
+      }
+    ],
+    [
+      {
+        "kind": "h1",
+        "text": "5 Limitations and future evaluation"
+      },
+      {
+        "kind": "p",
+        "text": "The central limitation is the small target evidence base: 172 exact measurements, with only 45 on the fixed test partition. IC50 and Kd are pooled as pActivity with assay indicators, and their proportions differ across partitions. Chemical relatedness, overlapping fold training sets, repeated use of the fixed test set across project iterations, and possible unlabeled representation exposure all limit generalization claims. None of the reported fold or seed variability is a confidence interval for a prospective discovery campaign."
+      },
+      {
+        "kind": "p",
+        "text": "The five-fold exact test has limited resolution, so the consistent RF advantage should not be described as established at a two-sided 0.05 threshold. The exploratory row-level result does not remove dependence concerns. The later 50-evaluation zoo is a repeated cross-validation design, not 50 independent experiments. Its reported strategy comparisons and stack selection cannot establish equivalence or future-performance guarantees."
+      },
+      {
+        "kind": "p",
+        "text": "Cycle 03 findings are available here as a campaign report, not as the complete later raw artifact bundle. Completion of the jobs queued on 1 December is outside that report's confirmed evidence. The version 4 benchmark and version 3 generator were not a single uniform-freeze experiment. Historical docking and registry results concern different candidates and cannot fill the missing final screen for the Cycle 03 shortlists."
+      },
+      {
+        "kind": "p",
+        "text": "The generative evidence is further limited by a single archived DAP training seed and the absence of prospective assays. The empty version 3 shortlist is evidence about the configured pipeline outcome, not the impossibility of generating active compounds. The later surviving shortlists establish a changed computational output, not successful hit discovery. The GP audit remains model-based and cannot adjudicate true target affinity."
+      },
+      {
+        "kind": "p",
+        "text": "A stronger follow-up would freeze the dataset and predictor-selection rule before generation; compare policies under matched scoring budgets and multiple training seeds; record the entire candidate funnel and absolute selectivity margins; and reserve prospective measurements for a predefined evaluation. Uncertainty calibration should be fitted and tested with the same deployed prediction procedure and reported separately for historical and generated chemistry. Experimental activity and off-target measurements would then determine whether improved internal reward has practical value."
+      },
+      {
+        "kind": "h1",
+        "text": "6 Conclusion"
+      },
+      {
+        "kind": "p",
+        "text": "The available TNK1 results support a restrained methodological conclusion. On the directly audited target observations, a random forest outperforms the production deep ensemble numerically across all five RMSE folds. Temperature scaling improves Gaussian interval coverage without improving uncertainty ranking on the held-out population. Reinforcement learning substantially increases an internal reward, while candidate acceptance and predicted selectivity remain separate constraints. The later campaign report reinforces these concerns but requires its own complete raw-result audit. The project currently demonstrates a reproducible computational evaluation and identifies limitations that must be addressed before claiming selective TNK1 hit discovery."
+      },
+      {
+        "kind": "h1",
+        "text": "Code and data availability"
+      },
+      {
+        "kind": "p",
+        "text": "The companion analysis directory includes the metric recomputation script, input SHA256 records, machine-readable results, figure-generation code, manuscript source, and a provenance review. Analyses operate on the existing project artifacts and do not modify the original results. The large frozen feature stores and trained checkpoints are not embedded in the manuscript; reproduction of model training requires those dependencies. No new experimental data are reported."
+      }
+    ],
+    [
+      {
+        "kind": "h1",
+        "text": "References"
+      },
+      {
+        "kind": "ref",
+        "text": "[1] Chan TY, Egbert CM, Maxson JE, et al. TNK1 is a ubiquitin-binding and 14-3-3-regulated kinase that can be targeted to block tumor growth. Nature Communications. 2021;12:5337. https://doi.org/10.1038/s41467-021-25622-3"
+      },
+      {
+        "kind": "ref",
+        "text": "[2] Wu Z, Ramsundar B, Feinberg EN, et al. MoleculeNet: a benchmark for molecular machine learning. Chemical Science. 2018;9:513-530. https://doi.org/10.1039/C7SC02664A"
+      },
+      {
+        "kind": "ref",
+        "text": "[3] Deng J, Yang Z, Wang H, Ojima I, Samaras D, Wang F. A systematic study of key elements underlying molecular property prediction. Nature Communications. 2023;14:6395. https://doi.org/10.1038/s41467-023-41948-6"
+      },
+      {
+        "kind": "ref",
+        "text": "[4] Cawley GC, Talbot NLC. On Over-fitting in Model Selection and Subsequent Selection Bias in Performance Evaluation. Journal of Machine Learning Research. 2010;11:2079-2107. https://www.jmlr.org/papers/v11/cawley10a.html"
+      },
+      {
+        "kind": "ref",
+        "text": "[5] Hirschfeld L, Swanson K, Yang K, Barzilay R, Coley CW. Uncertainty Quantification Using Neural Networks for Molecular Property Prediction. Journal of Chemical Information and Modeling. 2020;60:3770-3780. https://doi.org/10.1021/acs.jcim.0c00502"
+      },
+      {
+        "kind": "ref",
+        "text": "[6] Barber RF, Candes EJ, Ramdas A, Tibshirani RJ. Conformal prediction beyond exchangeability. Annals of Statistics. 2023;51:816-845. https://doi.org/10.1214/23-AOS2276"
+      },
+      {
+        "kind": "ref",
+        "text": "[7] Olivecrona M, Blaschke T, Engkvist O, Chen H. Molecular de-novo design through deep reinforcement learning. Journal of Cheminformatics. 2017;9:48. https://doi.org/10.1186/s13321-017-0235-x"
+      },
+      {
+        "kind": "ref",
+        "text": "[8] Guo J, Schwaller P. Augmented Memory: Sample-Efficient Generative Molecular Design with Reinforcement Learning. JACS Au. 2024;4:2160-2172. https://doi.org/10.1021/jacsau.4c00066"
+      },
+      {
+        "kind": "ref",
+        "text": "[9] Fannjiang C, Bates S, Angelopoulos AN, Listgarten J, Jordan MI. Conformal prediction under feedback covariate shift for biomolecular design. Proceedings of the National Academy of Sciences. 2022;119(43):e2204569119. https://doi.org/10.1073/pnas.2204569119"
+      },
+      {
+        "kind": "h1",
+        "text": "Appendix A Evidence map"
+      },
+      {
+        "kind": "table",
+        "caption": "Table A1. Key artifact locations relative to the project root.",
+        "headers": [
+          "Location",
+          "Role"
+        ],
+        "rows": [
+          [
+            "TO_RUN_ON_GPU/results_hpc/runs/critic_comparison.csv",
+            "Paired fold metrics"
+          ],
+          [
+            "TO_RUN_ON_GPU/results_hpc/runs/critic_comparison_per_row.csv",
+            "Paired prediction and residual reanalysis"
+          ],
+          [
+            "TO_RUN_ON_GPU/results_hpc/runs/stage4_oof_predictions.csv",
+            "Development uncertainty and calibration reconstruction"
+          ],
+          [
+            "TO_RUN_ON_GPU/results_hpc/runs/stage4_uq_comparison.csv",
+            "Fixed-test Gaussian coverage diagnostics"
+          ],
+          [
+            "TO_RUN_ON_GPU/results_hpc/runs/rl_min/history.csv",
+            "Version 3 optimization trajectory"
+          ],
+          [
+            "RUN_REPORT_CYCLE03_HPC.md",
+            "Reported later comparisons and status"
+          ],
+          [
+            "paper/results_analysis_2026_12_02/audit_local/verified_metrics.json",
+            "Recomputed values and source hashes"
+          ]
+        ],
+        "note": "The archive directory identifies version 3 evidence. The Cycle 03 document is a separate, later source.",
+        "widths": [
+          4.4,
+          2.31
+        ]
+      }
+    ]
+  ]
+}

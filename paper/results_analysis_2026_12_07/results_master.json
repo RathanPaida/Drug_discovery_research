@@ -1,0 +1,1231 @@
+{
+ "meta": {
+  "compiled": "2026-12-07",
+  "target": "TNK1 / Q13470 (tyrosine kinase non-receptor 1)",
+  "tiers": {
+   "T1": "recomputed from raw artifacts present on this machine",
+   "T2": "transcribed from the author's HPC run report; raw artifacts on cluster"
+  }
+ },
+ "data": {
+  "tier": "T1/T2",
+  "freezes": {
+   "v3": {
+    "sha256_16": "76ab324c18254853",
+    "rows": 1103498,
+    "distinct_cells": 704375,
+    "rows_in_duplicated_cell": 593214,
+    "frac_dup": 0.538,
+    "cells_disagree_gt_0p5_log": 55087,
+    "within_cell_p95_spread": 2.32,
+    "within_cell_max_spread": 8.38,
+    "compounds": 331620,
+    "kinases": 448,
+    "tier": "T1"
+   },
+   "v4": {
+    "sha256_16": "8fba70ebb270a2f1",
+    "rows": 756714,
+    "distinct_cells": 756714,
+    "rows_in_duplicated_cell": 0,
+    "compounds": 358210,
+    "kinases": 467,
+    "exact": 558314,
+    "censored": 198400,
+    "cells_gained": 52345,
+    "cells_lost": 2558,
+    "tier": "T2"
+   }
+  },
+  "tnk1": {
+   "rows": 380,
+   "exact": 172,
+   "censored": 208,
+   "ic50": 105,
+   "kd": 67,
+   "dev_exact_rows": 127,
+   "test_exact_rows": 45,
+   "dev_ic50": 66,
+   "dev_kd": 61,
+   "test_ic50": 39,
+   "test_kd": 6,
+   "dev_test_key_overlap": 0,
+   "dev_test_scaffold_overlap": 0,
+   "target_range": [
+    5.0887,
+    8.8633
+   ],
+   "tier": "T1"
+  },
+  "v4_sources": {
+   "CHEMBL": 522416,
+   "CHEMBL37": 106673,
+   "BINDINGDB": 75764,
+   "PUBCHEM": 50035,
+   "DAVIS": 1056,
+   "IUPHAR": 770,
+   "tier": "T2"
+  }
+ },
+ "zoo_roster": {
+  "tier": "T1 (source code)",
+  "n_registered": 26,
+  "n_evaluated": 25,
+  "failed": {
+   "gp_minmax_rbf": "LinAlgError (Cholesky) on all 50 folds"
+  },
+  "representations": {
+   "ecfp4_desc200": "ECFP4 bits + 200 RDKit descriptors",
+   "ecfp4_count": "ECFP4 count fingerprint",
+   "rdkit_desc_all": "full RDKit descriptor block",
+   "admet_best_combo": "descriptor/fingerprint combination selected on ADMET tasks"
+  },
+  "models": [
+   [
+    "rf",
+    "ecfp4_desc200",
+    "tree ensemble"
+   ],
+   [
+    "rf_fp",
+    "ecfp4_count",
+    "tree ensemble"
+   ],
+   [
+    "extratrees",
+    "ecfp4_desc200",
+    "tree ensemble"
+   ],
+   [
+    "qrf",
+    "ecfp4_desc200",
+    "quantile forest"
+   ],
+   [
+    "xgb",
+    "ecfp4_desc200",
+    "gradient boosting"
+   ],
+   [
+    "lgbm",
+    "ecfp4_desc200",
+    "gradient boosting"
+   ],
+   [
+    "catboost",
+    "ecfp4_desc200",
+    "gradient boosting"
+   ],
+   [
+    "ngboost",
+    "ecfp4_desc200",
+    "natural-gradient boosting"
+   ],
+   [
+    "ridge",
+    "ecfp4_desc200",
+    "linear"
+   ],
+   [
+    "lasso",
+    "ecfp4_desc200",
+    "linear"
+   ],
+   [
+    "elasticnet",
+    "ecfp4_desc200",
+    "linear"
+   ],
+   [
+    "bayes_ridge",
+    "ecfp4_desc200",
+    "Bayesian linear"
+   ],
+   [
+    "ard",
+    "ecfp4_desc200",
+    "Bayesian linear"
+   ],
+   [
+    "pls",
+    "ecfp4_desc200",
+    "latent linear"
+   ],
+   [
+    "knn_tanimoto",
+    "ecfp4_count",
+    "neighbour"
+   ],
+   [
+    "svr_rbf",
+    "rdkit_desc_all",
+    "kernel SVR"
+   ],
+   [
+    "svr_rbf_combo",
+    "admet_best_combo",
+    "kernel SVR"
+   ],
+   [
+    "svr_tanimoto",
+    "ecfp4_count",
+    "kernel SVR"
+   ],
+   [
+    "krr_tanimoto",
+    "ecfp4_count",
+    "kernel ridge"
+   ],
+   [
+    "mean_baseline",
+    "ecfp4_count",
+    "trivial"
+   ],
+   [
+    "gp_minmax",
+    "ecfp4_count",
+    "Gaussian process"
+   ],
+   [
+    "gp_tanimoto",
+    "ecfp4_count",
+    "Gaussian process"
+   ],
+   [
+    "gp_matern",
+    "rdkit_desc_all",
+    "Gaussian process"
+   ],
+   [
+    "gp_rbf",
+    "rdkit_desc_all",
+    "Gaussian process"
+   ],
+   [
+    "gp_minmax_rbf",
+    "ecfp4_count",
+    "Gaussian process"
+   ],
+   [
+    "gp_tanimoto_gpytorch",
+    "ecfp4_count",
+    "Gaussian process (GPyTorch)"
+   ]
+  ]
+ },
+ "zoo_results": {
+  "tier": "T2",
+  "folds": 50,
+  "n": 127,
+  "spread_best_to_20th": [
+   0.69,
+   0.59
+  ],
+  "rows": [
+   [
+    "svr_rbf_combo",
+    0.69,
+    0.11,
+    0.654,
+    null,
+    0.975
+   ],
+   [
+    "rf_fp",
+    0.679,
+    0.098,
+    0.667,
+    0.393,
+    0.866
+   ],
+   [
+    "extratrees",
+    0.674,
+    0.102,
+    0.667,
+    0.407,
+    0.849
+   ],
+   [
+    "gp_minmax",
+    0.673,
+    0.109,
+    0.68,
+    0.32,
+    0.94
+   ],
+   [
+    "rf",
+    0.672,
+    0.085,
+    0.659,
+    0.39,
+    0.845
+   ],
+   [
+    "qrf",
+    0.67,
+    0.089,
+    0.657,
+    0.393,
+    0.857
+   ],
+   [
+    "ard",
+    0.512,
+    0.145,
+    0.899,
+    0.208,
+    2.032
+   ],
+   [
+    "mean_baseline",
+    null,
+    null,
+    0.949,
+    null,
+    1.362
+   ]
+  ],
+  "cols": [
+   "model",
+   "spearman_mean",
+   "spearman_sd",
+   "rmse",
+   "err_sigma_rho",
+   "cNLL"
+  ]
+ },
+ "stacking": {
+  "tier": "T2",
+  "n_candidates": 26,
+  "n_combiners": 12,
+  "chosen": "single:rf_fp",
+  "metric": "spearman",
+  "stack_beats_best_single": false,
+  "ranking": [
+   [
+    "single:rf_fp",
+    -0.70639
+   ],
+   [
+    "stack:trimmed_mean",
+    -0.70574
+   ],
+   [
+    "single:svr_rbf_combo",
+    -0.70048
+   ],
+   [
+    "stack:median",
+    -0.70043
+   ],
+   [
+    "stack:mean",
+    -0.69907
+   ]
+  ],
+  "combined_err_unc_rho": 0.285,
+  "combined_cov90": 0.929,
+  "mixture_nll_uniform": 1.492,
+  "mixture_nll_logscore": 0.832
+ },
+ "critic": {
+  "folds": 5,
+  "n": 127,
+  "design": "paired outer folds, identical rows",
+  "v3": {
+   "tier": "T1",
+   "sha256_16": "76ab324c18254853",
+   "rows": [
+    [
+     "RF",
+     0.6856,
+     0.6752
+    ],
+    [
+     "XGB",
+     0.6826,
+     0.6964
+    ],
+    [
+     "kNN",
+     0.5892,
+     0.793
+    ],
+    [
+     "DeepEnsemble",
+     0.501,
+     0.9537
+    ]
+   ],
+   "sd": {
+    "RF": [
+     0.0791,
+     0.1243
+    ],
+    "XGB": [
+     0.0893,
+     0.125
+    ],
+    "kNN": [
+     0.1174,
+     0.0939
+    ],
+    "DeepEnsemble": [
+     0.121,
+     0.0625
+    ]
+   },
+   "paired_vs_ensemble": {
+    "RF": {
+     "rmse_gain": 0.2785,
+     "rmse_gain_frac": 0.292,
+     "folds_better": 5,
+     "fold_wilcoxon_p": 0.0625,
+     "row_wilcoxon_p": 0.0008605,
+     "n_rows": 127
+    },
+    "XGB": {
+     "rmse_gain": 0.2573,
+     "rmse_gain_frac": 0.2698,
+     "folds_better": 5,
+     "fold_wilcoxon_p": 0.0625,
+     "row_wilcoxon_p": 0.003625,
+     "n_rows": 127
+    },
+    "kNN": {
+     "rmse_gain": 0.1608,
+     "rmse_gain_frac": 0.1686,
+     "folds_better": 5,
+     "fold_wilcoxon_p": 0.0625,
+     "row_wilcoxon_p": 0.04036,
+     "n_rows": 127
+    }
+   },
+   "recompute_max_abs_diff": 2.22e-16
+  },
+  "v4": {
+   "tier": "T2",
+   "sha256_16": "8fba70ebb270a2f1",
+   "rows": [
+    [
+     "RF",
+     0.689,
+     0.671
+    ],
+    [
+     "XGB",
+     0.678,
+     0.709
+    ],
+    [
+     "kNN",
+     0.589,
+     0.793
+    ],
+    [
+     "DeepEnsemble",
+     0.446,
+     0.913
+    ]
+   ],
+   "ensemble_worst_rmse_folds": "5 of 5",
+   "ensemble_worst_rho_folds": "4 of 5"
+  }
+ },
+ "uncertainty": {
+  "n_test": 45,
+  "err_sigma_rho": {
+   "tier": "T1/T2",
+   "rows": [
+    [
+     "extratrees",
+     0.407,
+     "T2"
+    ],
+    [
+     "rf_fp",
+     0.393,
+     "T2"
+    ],
+    [
+     "qrf",
+     0.393,
+     "T2"
+    ],
+    [
+     "gp_tanimoto",
+     0.283,
+     "T2"
+    ],
+    [
+     "RF",
+     0.252,
+     "T2"
+    ],
+    [
+     "gp_minmax",
+     0.32,
+     "T2"
+    ],
+    [
+     "DeepEnsemble (raw)",
+     -0.003,
+     "T2"
+    ],
+    [
+     "DeepEnsemble (MC-dropout)",
+     -0.222,
+     "T2"
+    ]
+   ]
+  },
+  "v3_verified": {
+   "tier": "T1",
+   "oof_total_sd_rho": 0.3541,
+   "oof_epi_sd_rho": 0.2863,
+   "test_err_sd_rho": -0.021,
+   "cov90_raw": 0.8222,
+   "cov90_calibrated": 0.8889,
+   "note": "raw/calibrated Gaussian coverage on the 45-row test table"
+  },
+  "conformal": {
+   "tier": "T1",
+   "tau": 1.1312,
+   "q": 1.8935,
+   "q_times_tau": 2.1419,
+   "order_statistic": 59,
+   "calibration_n": 64,
+   "temperature_n": 63,
+   "in_sample_coverage": 0.9219,
+   "caveat": "calibration-subset coverage is in-sample"
+  },
+  "v4_calibration": {
+   "tier": "T2",
+   "cov90_before": 0.867,
+   "cov90_after": 0.933,
+   "err_sigma_rho_unchanged": true
+  }
+ },
+ "ablation": {
+  "tier": "T2",
+  "n_heldout": 45,
+  "rows": [
+   [
+    "A0",
+    "Scratch D-MPNN, TNK1 only",
+    1.144,
+    0.183,
+    true
+   ],
+   [
+    "A1",
+    "SSL + TNK1 fine-tune, no kinome",
+    5.027,
+    0.175,
+    true
+   ],
+   [
+    "A2",
+    "Kinome multi-head (A), zero-shot",
+    0.737,
+    0.312,
+    false
+   ],
+   [
+    "A3",
+    "Kinome multi-head (A) + fine-tune",
+    0.584,
+    0.349,
+    false
+   ],
+   [
+    "A4",
+    "Target-conditioned (B), zero-shot",
+    0.751,
+    0.355,
+    false
+   ],
+   [
+    "A5",
+    "Design B + plain fine-tune",
+    0.56,
+    0.273,
+    false
+   ],
+   [
+    "A6",
+    "+ related-kinase weighting",
+    0.591,
+    0.314,
+    false
+   ],
+   [
+    "A7",
+    "FULL (+ censored loss, 3-phase L2-SP)",
+    0.587,
+    0.328,
+    false
+   ]
+  ],
+  "a0_to_a5_rmse_reduction": 0.5105,
+  "a5_to_a7_delta_rmse": -0.027,
+  "a5_to_a7_delta_rho": 0.055,
+  "morgan_rf_heldout": {
+   "rmse": 0.442,
+   "spearman": 0.62,
+   "note": "beats every neural arm on both metrics on the same 45 rows"
+  },
+  "a1_diagnosis": "pretrained encoder + random head, no linear probe; RMSE 5.027 ~ MAE 5.000 is a constant 5-log offset, Pearson 0.368 intact"
+ },
+ "finetune": {
+  "tier": "T2",
+  "n_strategies": 10,
+  "folds": 5,
+  "incumbent": "l2sp",
+  "all_holm_p": 1.0,
+  "rows": [
+   [
+    "ema",
+    0.677,
+    0.891,
+    0.414,
+    1.0
+   ],
+   [
+    "swa",
+    0.671,
+    0.877,
+    0.387,
+    1.0
+   ],
+   [
+    "plain",
+    0.67,
+    0.857,
+    0.405,
+    1.0
+   ],
+   [
+    "l2sp",
+    0.669,
+    0.864,
+    0.541,
+    null
+   ],
+   [
+    "lp_ft",
+    0.659,
+    0.865,
+    0.41,
+    1.0
+   ],
+   [
+    "mixout",
+    0.661,
+    0.949,
+    0.328,
+    1.0
+   ],
+   [
+    "head_only",
+    0.662,
+    0.876,
+    0.419,
+    1.0
+   ],
+   [
+    "surgical_first",
+    0.662,
+    0.876,
+    0.423,
+    1.0
+   ],
+   [
+    "surgical_last",
+    0.661,
+    0.876,
+    0.421,
+    1.0
+   ],
+   [
+    "gradual",
+    0.652,
+    0.891,
+    0.4,
+    1.0
+   ]
+  ],
+  "fold_sd_range": [
+   0.03,
+   0.05
+  ],
+  "mean_diff_range": 0.02,
+  "donor_selection": {
+   "candidates": 466,
+   "judged": 339,
+   "positively_correlated": 290,
+   "strong": 140,
+   "anticorrelated": 9,
+   "top": [
+    [
+     "P34947",
+     0.876,
+     11
+    ],
+    [
+     "Q07912",
+     0.839,
+     102
+    ]
+   ]
+  }
+ },
+ "rl": {
+  "tier": "T2",
+  "prior_baseline": 0.0766,
+  "steps": 1000,
+  "batch": 128,
+  "seed": 42,
+  "freeze": "v3",
+  "reward_weights": {
+   "pot": 3.0,
+   "sel": 2.5,
+   "hinge": 2.0,
+   "ad": 1.0,
+   "sa": 1.5,
+   "safety": 2.5,
+   "name": "weights_v2"
+  },
+  "runtime_calibration": {
+   "pot_c": 6.171,
+   "sel_c": -0.46,
+   "prior_samples": 9638,
+   "config_literal_sel_c": 1.2,
+   "note": "sel_c is the 70th percentile of the prior's own mu_sel -> the term is relative"
+  },
+  "rows": [
+   [
+    "dap",
+    "DAP (REINVENT)",
+    0.561,
+    7.33,
+    0.941,
+    0.975,
+    115.0,
+    124,
+    "validated"
+   ],
+   [
+    "ahc",
+    "Augmented Hill-Climb",
+    0.509,
+    6.65,
+    0.983,
+    0.951,
+    115.7,
+    153,
+    "validated"
+   ],
+   [
+    "augmem",
+    "Augmented Memory",
+    0.485,
+    6.33,
+    0.927,
+    1.0,
+    116.7,
+    106,
+    "validated"
+   ],
+   [
+    "grpo",
+    "GRPO",
+    0.22,
+    2.87,
+    0.996,
+    0.125,
+    7.3,
+    95,
+    "quarantined: policy collapse"
+   ],
+   [
+    "ppo",
+    "PPO",
+    0.118,
+    1.54,
+    0.964,
+    1.0,
+    114.4,
+    177,
+    "quarantined: sequence-scale PG"
+   ],
+   [
+    "drgrpo",
+    "Dr.GRPO",
+    0.088,
+    1.14,
+    0.948,
+    1.0,
+    118.1,
+    157,
+    "quarantined: sequence-scale PG"
+   ],
+   [
+    "rloo",
+    "RLOO",
+    0.069,
+    0.9,
+    0.841,
+    1.0,
+    107.0,
+    167,
+    "quarantined: sequence-scale PG"
+   ],
+   [
+    "gflownet",
+    "GFlowNet (trajectory bal.)",
+    0.0,
+    0.0,
+    0.001,
+    1.0,
+    0.1,
+    39,
+    "quarantined: policy collapse"
+   ]
+  ],
+  "cols": [
+   "algo",
+   "name",
+   "score_last10",
+   "x_prior",
+   "validity",
+   "uniqueness",
+   "scaffolds_per_128",
+   "min_len",
+   "status"
+  ],
+  "quarantine_note": "runs/_broken_sequence_scale_kl and runs/_degenerate_collapse; the repository forbids reporting these as properties of the algorithm. Corrected implementations are deployed and unit-tested but the re-runs had not completed."
+ },
+ "dap_v3_verified": {
+  "tier": "T1",
+  "steps": 1000,
+  "seed": 42,
+  "prior_baseline": {
+   "n": 2000,
+   "score_mean": 0.074316,
+   "score_max": 0.750355,
+   "score_p99": 0.592219,
+   "validity": 0.964,
+   "uniqueness": 1.0,
+   "n_scaffolds": 1841
+  },
+  "first_10_mean": 0.09192,
+  "last_10_mean": 0.540963,
+  "reward_multiple": 7.2792,
+  "last_10": {
+   "validity": 0.98203,
+   "uniqueness": 0.97188,
+   "novel_frac": 0.48438,
+   "n_scaffolds": 120.7
+  },
+  "saved": {
+   "rows": 100,
+   "unique_smiles": 100,
+   "max_score": 0.895687
+  },
+  "candidate_rows_after_audit": 0,
+  "caveat": "reward is an internal predictor score, not measured biological activity"
+ },
+ "candidates_v4": {
+  "tier": "T2",
+  "pareto_keep": 1500,
+  "pool_size": 200000,
+  "exploit_min_sel": 1.5,
+  "audit_tol": 1.0,
+  "sample_seed": 2,
+  "sets": {
+   "cycle_11": {
+    "algo": "augmem",
+    "n": 1500,
+    "scaffolds": 1107,
+    "median_R": 0.755,
+    "median_mu": 7.232,
+    "median_mu_gp": 6.483,
+    "median_mu_sel": -0.039,
+    "n_sel_gt_0p5": 0,
+    "n_sel_gt_1p0": 0,
+    "n_sel_gt_1p5": 0,
+    "n_sel_lt_0": 948,
+    "hinge_eq_1": 1500,
+    "ad_eq_1": 1201,
+    "mw_gt_500": 79,
+    "mw_gt_550": 9,
+    "sa_gt_4": 5,
+    "already_measured": 0
+   },
+   "cycle_12": {
+    "algo": "ahc",
+    "n": 1500,
+    "scaffolds": 893,
+    "median_R": 0.801,
+    "median_mu": 7.743,
+    "median_mu_gp": 6.986,
+    "median_mu_sel": 0.044,
+    "n_sel_gt_0p5": 0,
+    "n_sel_gt_1p0": 0,
+    "n_sel_gt_1p5": 0,
+    "n_sel_lt_0": 420,
+    "hinge_eq_1": 1500,
+    "ad_eq_1": 1211,
+    "mw_gt_500": 526,
+    "mw_gt_550": 108,
+    "sa_gt_4": 8,
+    "already_measured": 0,
+    "allow_small_pool": true
+   }
+  },
+  "cross_set": {
+   "shared_smiles": 0,
+   "shared_scaffolds": 0,
+   "measured_in_kinome_v3": 0,
+   "kinome_measured_compounds": 331620
+  },
+  "mw_inflation": {
+   "ahc_frac_gt_500": 0.35,
+   "augmem_frac_gt_500": 0.05,
+   "ahc_top40_median_mw": 507.5,
+   "reward_mw_spearman_ahc": 0.315,
+   "reward_mw_spearman_augmem": 0.485
+  },
+  "saturation": {
+   "hinge_constant_over_survivors": true,
+   "ad_frac_at_1": 0.8,
+   "note": "a reward term constant across the selected population carries no ranking information; `ad` is the documented off-distribution guard"
+  }
+ },
+ "optimism": {
+  "tier": "T2",
+  "statistic": "signed mu - mu_gp (ensemble minus Tanimoto GP)",
+  "audit_tol": 1.0,
+  "gap_p99": 0.996,
+  "rows": [
+   [
+    "augmem",
+    true,
+    0.987,
+    0.788,
+    0.618,
+    288,
+    423
+   ],
+   [
+    "ahc",
+    true,
+    0.995,
+    0.821,
+    0.316,
+    206,
+    441
+   ],
+   [
+    "drgrpo",
+    false,
+    0.459,
+    -0.106,
+    -0.15,
+    626,
+    217
+   ],
+   [
+    "rloo",
+    false,
+    0.523,
+    0.056,
+    -0.063,
+    637,
+    202
+   ],
+   [
+    "ppo",
+    false,
+    0.324,
+    -0.36,
+    -0.081,
+    648,
+    157
+   ]
+  ],
+  "cols": [
+   "set",
+   "learned",
+   "frac_ens_above_gp",
+   "median_signed_gap",
+   "pearson_R_vs_absgap",
+   "gap_le_0p5",
+   "gap_in_0p9_1p0"
+  ],
+  "top40_median_gap": {
+   "augmem": 0.902,
+   "ahc": 0.891
+  },
+  "v3_gate_history": {
+   "molecules_audited": 89,
+   "rejected": 89,
+   "gap_range": [
+    1.18,
+    2.37
+   ]
+  },
+  "tol_0p5_survivors": {
+   "augmem": 288,
+   "ahc": 206
+  }
+ },
+ "cycle01_docking": {
+  "tier": "T1",
+  "engine": "AutoDock Vina 1.2.7",
+  "receptor": "AlphaFold2 TNK1 catalytic domain (residues 116-377)",
+  "n": 40,
+  "success": 40,
+  "affinity_kcal_mol": {
+   "mean": -7.302250000000001,
+   "sd": 1.4603520606434741,
+   "median": -7.91,
+   "best": -9.45,
+   "worst": -3.8
+  },
+  "hinge_contact_n": 27,
+  "hinge_contact_rate": 0.675,
+  "by_slice": {
+   "EXPLOIT": {
+    "n": 16,
+    "mean": -7.871874999999999,
+    "sd": 1.5421898661751516,
+    "best": -8.95,
+    "hinge_rate": 0.8125
+   },
+   "EXPLORE": {
+    "n": 12,
+    "mean": -6.862500000000001,
+    "sd": 0.9258325491636754,
+    "best": -8.74,
+    "hinge_rate": 0.8333333333333334
+   },
+   "HIGH_PPID": {
+    "n": 4,
+    "mean": -8.015,
+    "sd": 0.16901676445449593,
+    "best": -8.2,
+    "hinge_rate": 0.5
+   },
+   "NOVEL_SCAFFOLD": {
+    "n": 8,
+    "mean": -6.4662500000000005,
+    "sd": 1.8066301503074722,
+    "best": -9.45,
+    "hinge_rate": 0.25
+   }
+  },
+  "slice_kruskal_p": 0.1006648581135327
+ },
+ "cycle01_controls": {
+  "tier": "T1",
+  "controls": {
+   "CTRL_DASATINIB": {
+    "affinity": -8.37,
+    "hinge": true
+   },
+   "CTRL_BOSUTINIB": {
+    "affinity": -8.26,
+    "hinge": false
+   },
+   "CTRL_TP0903": {
+    "affinity": -9.4,
+    "hinge": true
+   }
+  },
+  "control_mean": -8.676666666666668,
+  "control_best": -9.4,
+  "candidate_mean": -7.302250000000001,
+  "gap_kcal_mol": 1.3744166666666668,
+  "cohen_d": 0.9411543310049896,
+  "n_better_than_control_mean": 7,
+  "n_better_than_best_control": 1,
+  "t_p_two_sided": 6.030992352071443e-07,
+  "wilcoxon_p_two_sided": 2.382346268831749e-06,
+  "direction": "candidates bind more weakly than the clinical controls"
+ },
+ "cycle01_orthogonality": {
+  "tier": "T1",
+  "n": 40,
+  "convention": "affinity is negative-is-stronger, so AGREEMENT would be a NEGATIVE rho",
+  "critic_pic50_vs_docking": {
+   "spearman": 0.15197710978771795,
+   "p": 0.3491898531930303,
+   "ci95": [
+    -0.15173045984251118,
+    0.43692474731509723
+   ],
+   "pearson": 0.18798651743718595,
+   "pearson_p": 0.24538895715933737,
+   "verdict": "no detectable agreement; 95% CI spans zero"
+  },
+  "composite_reward_vs_docking": {
+   "spearman": -0.5069656180819925,
+   "p": 0.0008425409012939989,
+   "ci95": [
+    -0.7256591290269129,
+    -0.21907493101935716
+   ]
+  },
+  "sa_score_vs_docking": {
+   "spearman": 0.7526867253536299,
+   "p": 2.121772783409939e-08,
+   "verdict": "synthetic-accessibility score tracks affinity more strongly than the reward does, which is the known Vina size/complexity bias; the reward-docking association is therefore confounded"
+  },
+  "other_covariates": {
+   "qed_score": {
+    "spearman": 0.41278851748594453,
+    "p": 0.00811800077636751
+   },
+   "ppid_score": {
+    "spearman": -0.21520709250186723,
+    "p": 0.18232927481431097
+   },
+   "mol_weight": {
+    "spearman": -0.05272292327203548,
+    "p": 0.7466193549523286
+   },
+   "clogp": {
+    "spearman": -0.26633519425143903,
+    "p": 0.09667425545662524
+   },
+   "tpsa": {
+    "spearman": 0.00884501650566852,
+    "p": 0.9568013863417788
+   },
+   "pred_sigma_epi": {
+    "spearman": -0.3354753979017774,
+    "p": 0.034326983036510654
+   }
+  },
+  "hinge_term_validity": {
+   "n_hinge": 27,
+   "n_no_hinge": 13,
+   "mean_hinge": -7.65962962962963,
+   "mean_no_hinge": -6.5600000000000005,
+   "mannwhitney_p": 0.03502353284761438,
+   "verdict": "the hinge-contact term is the one reward component with independent structural support"
+  }
+ },
+ "cycle01_novelty": {
+  "tier": "T1",
+  "checked": 40,
+  "pubchem_matches": 0,
+  "unichem_matches": 0,
+  "local_exact_matches": 0,
+  "local_skeletal_matches": 0,
+  "close_analogs_ge_0p85": 0,
+  "mean_max_tanimoto": 0.40527500000000005,
+  "sd_max_tanimoto": 0.07879085834647545,
+  "peak_max_tanimoto": 0.542,
+  "frac_below_0p4": 0.525,
+  "n_murcko_scaffolds": 22,
+  "caveat": "absence from PubChem/UniChem and a local store is not a freedom-to-operate or worldwide-novelty conclusion"
+ },
+ "selectivity_collapse": {
+  "tier": "T1",
+  "threshold_exploit_min_sel": 1.5,
+  "docked40": {
+   "n": 40,
+   "median": -1.0915,
+   "mean": -1.093675,
+   "sd": 0.36456003603219445,
+   "min": -1.914,
+   "max": -0.4,
+   "n_above_0p5": 0,
+   "n_above_1p5": 0,
+   "n_negative": 40
+  },
+  "stage7_pool": {
+   "n": 12000,
+   "median": -1.2308523654937744,
+   "mean": -1.2382699463361448,
+   "sd": 0.4241683248552237,
+   "max": 0.2500790059566498,
+   "p99": -0.2765004882216452,
+   "n_above_0p5": 0,
+   "n_above_1p5": 0
+  },
+  "combined_totals": {
+   "cycle01_pool": 12000,
+   "cycle01_docked_shortlist": 40,
+   "cycle03_sets": 3000,
+   "cycle01_total_plotted": 12040,
+   "grand_total": 15040,
+   "n_reaching_1p5": 0,
+   "note": "the 40 docked molecules are disjoint from the 12,000 pool (verified by RDKit canonical SMILES: 0 of 40 present), so they are counted separately"
+  },
+  "verdict": "across 12,000 Cycle-01 scored candidates (v3, DAP) and 3,000 Cycle-03 candidates (v4-critic, augmem/ahc), not one molecule reaches the pipeline's own 1.5-log selectivity threshold"
+ },
+ "developability": {
+  "tier": "T1",
+  "n": 40,
+  "median_qed": 0.4935,
+  "median_sa": 3.79,
+  "n_sa_gt_4": 16,
+  "median_herg_prob": 0.39344999999999997,
+  "n_herg_gt_0p5": 13,
+  "median_ames_prob": 0.24530000000000002,
+  "n_ames_gt_0p5": 0,
+  "n_structural_alerts": 0,
+  "median_mw": 477.675,
+  "median_clogp": 4.225,
+  "n_clogp_gt_5": 12
+ },
+ "t1_inputs": [
+  {
+   "path": "runs/cycle_01/docking_results_40_compounds.csv",
+   "sha256": "658bd4c4d951f073de5eb92a7438401bf99be9ebaaf9d5cf997172e7a7b4443b"
+  },
+  {
+   "path": "runs/cycle_01/docking_controls.json",
+   "sha256": "50288a8f80d080664c3f55b403b256a9f09baa5aa987e61d0ee42df57df654e1"
+  },
+  {
+   "path": "runs/cycle_01/novelty_verification_results.csv",
+   "sha256": "52ac834695a6c3f23fa80d4804e0600c0b8d092922962d3dd00250cfa29d7f32"
+  },
+  {
+   "path": "runs/cycle_01/novelty_verification_summary.json",
+   "sha256": "9e57f40cd161b8d1f9884596d9adab8d0feecd52a1822feeb90145d07bef45de"
+  },
+  {
+   "path": "runs/stage7_scored_candidates.csv",
+   "sha256": "a2720c67bffcbd4bf15cbcf3495da40d02599c6cf6eed38b0d5f600770080070"
+  }
+ ],
+ "outstanding": {
+  "cluster_queued_2026_12_01": {
+   "jobs": "2307-2314",
+   "status": "submitted; results not retrieved to this machine; cluster 172.17.120.214:22 unreachable on 2026-12-07",
+   "contents": [
+    "five corrected RL objectives (drgrpo, rloo, ppo, grpo, gflownet)",
+    "five candidate cycles 23-27",
+    "gp_minmax_rbf refit with escalating jitter",
+    "six-arm representation sweep"
+   ]
+  },
+  "never_run": [
+   "docking / route screening / registry novelty for the 3,000 Cycle-03 candidates (no Vina engine or AiZynthFinder on the cluster)",
+   "campaign-mode isolation (run_campaign.py)"
+  ],
+  "known_confounds": [
+   "v3/v4 split brain: predictor stages on v4, prior/RL/cycle on v3",
+   "cycle_12 realised pool size unrecoverable",
+   "funnel ratios for cycle_11-15 lost to an overwritten log"
+  ]
+ }
+}
