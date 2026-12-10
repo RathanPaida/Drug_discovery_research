@@ -131,7 +131,7 @@ def test_error_lists_every_path_tried(tmp_path, monkeypatch):
     with pytest.raises(SystemExit) as e:
         DP.resolve_vina("/nope/vina", root=tmp_path, env={"TNK1_VINA": "/also/nope"})
     msg = str(e.value)
-    assert "/nope/vina" in msg and "/also/nope" in msg
+    assert str(Path('/nope/vina')) in msg and str(Path('/also/nope')) in msg
     assert str(tmp_path / "tools" / "vina") in msg
 
 
@@ -145,5 +145,6 @@ def test_resolution_does_not_mutate_the_real_environment(tmp_path):
 
 def test_tilde_is_expanded(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     exe = _make_exe(tmp_path / "bin" / "vina")
     assert DP.resolve_vina("~/bin/vina", root=tmp_path, env={}) == exe

@@ -1,0 +1,29 @@
+{
+  "saved_ad_shape": [
+    127,
+    500
+  ],
+  "zoo_latent_shape": [
+    1,
+    2048
+  ],
+  "dimension_mismatch_reproduced": true,
+  "exception": "operands could not be broadcast together with shapes (1,2048) (500,) ",
+  "herg_rows": {
+    "train": 8693,
+    "validation": 1086,
+    "test": 1088
+  },
+  "herg_test_scaffolds": 885,
+  "herg_test_scaffolds_shared_with_train": 465,
+  "source_sha256": {
+    "data/processed/ad.pkl": "0d1babb0fcdbfe1b9811706747b1ffc554b7f9e982ddcbdfd23e8593308de74f",
+    "data/features/admet_7endpoints.parquet": "5008dea536b424baa7c01a50d3db486314aec9b0d51d2d743fc7f36bb9350a41",
+    "tnk1/admet/admet.py": "9f9328126cb0aa6164d5e54f55d265da1c508da7fb988c9ea5e283c166420392",
+    "tnk1/zoo/critic.py": "6c3c65a023eca9c9d04975c3d5a10f8ba1e97feae38cf166d411fc3ea3e6e06a",
+    "tnk1/zoo/deployment.py": "84165a36ec97f75f9f548f8197ea44c4dd2b21eb8f26eca2d6782928c6c25f60",
+    "rl_min/run_rl.py": "0447b3b42a7bd8bcc61785e097e070349f2922b66fdedcabba03b8e9c5d2310c",
+    "scripts/export_selected_predictor.py": "55f5e58b8091e605b0335cb9675a0f44fd13c2c932a25c9b4868a061cee90c53",
+    "scripts/run_stage4b_stack.py": "75715d2538f57457b0f32f3e94b2c06ac193c589a40e7310e774a9f59ed2a89d"
+  }
+}

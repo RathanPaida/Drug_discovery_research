@@ -58,8 +58,8 @@ def pipeline_root(root: Path | None = None) -> Path:
 def cycle_paths(cycle: int, root: Path | None = None) -> dict[str, Path]:
     """Every per-cycle docking path, derived from the cycle number.
 
-    `contract` is the novelty-audited table; `contract_fallback` is the plain hand-off
-    table that earlier cycles wrote. A caller should prefer the first and fall back.
+    `contract` is a legacy annotated copy. New cycles use the frozen hand-off at
+    `contract_fallback`. The dictionary keys are retained for existing callers.
     """
     if int(cycle) < 1:
         raise ValueError(f"cycle must be >= 1, got {cycle!r}")
@@ -94,7 +94,7 @@ def resolve_vina(explicit: str | os.PathLike | None = None,
     if from_env:
         cands.append(Path(from_env).expanduser())
     for name in VINA_NAMES:
-        found = shutil.which(name)
+        found = shutil.which(name, path=environ.get("PATH", ""))
         if found:
             cands.append(Path(found))
     for name in VINA_NAMES:
@@ -102,7 +102,7 @@ def resolve_vina(explicit: str | os.PathLike | None = None,
 
     for c in cands:
         tried.append(str(c))
-        if c.is_file():
-            return c
+        if c.is_file() and (not (explicit or from_env) or c == cands[0]):
+            return c.resolve()
 
     raise SystemExit(_VINA_HELP + "\n  Looked in:\n" + "\n".join(f"    {t}" for t in tried))
