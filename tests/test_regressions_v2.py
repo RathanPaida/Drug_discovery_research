@@ -130,8 +130,14 @@ def test_fp_distance_stays_bounded_regardless():
     reward should prefer it for any hard in/out decision."""
     Z, FP, rng = _degenerate_latent()
     ad = ApplicabilityDomain().fit(Z, FP)
-    _, d_fp = ad.distances(Z * 1e6, (rng.rand(50, 2048) < 0.5).astype(float))
+    # distances() now requires one fingerprint row per latent row and refuses a ragged
+    # pair outright, so query with a matching block rather than 50 rows against 304.
+    query = (rng.rand(len(Z), FP.shape[1]) < 0.5).astype(float)
+    _, d_fp = ad.distances(Z * 1e6, query)
     assert ((d_fp >= 0) & (d_fp <= 1)).all()
+
+    with pytest.raises(ValueError, match="fingerprint|shape|mismatch"):
+        ad.distances(Z * 1e6, query[:50])
 
 
 # ──────────────────────────────────────────── #3 reward centre calibration

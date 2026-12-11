@@ -26,15 +26,27 @@ class ApplicabilityDomain:
     d_lat up to 240831.9 against a d_thr_lat of 1.007, which turned r_ad -- nominally a
     weight-1.5 regulariser -- into the single largest source of variance in the RL reward
     (sd(log r_ad) = 2.66, above even r_pot). Flooring each sd at `sd_floor_frac` x the
-    median sd keeps low-variance dimensions from exploding while leaving informative ones
+    global standard deviation keeps low-variance dimensions from exploding while leaving informative ones
     untouched. Set sd_floor_frac=0.0 to reproduce the old (broken) behaviour exactly.
     """
 
     def __init__(self, k=5, pct=95, sd_floor_frac=0.05, d_lat_clip=50.0):
+        if (not isinstance(k, (int, np.integer)) or k < 1 or not 0 < pct <= 100
+                or not np.isfinite(sd_floor_frac) or sd_floor_frac < 0
+                or (d_lat_clip and (not np.isfinite(d_lat_clip) or d_lat_clip < 1))):
+            raise ValueError("Invalid applicability-domain settings")
         self.k, self.pct = k, pct
         self.sd_floor_frac, self.d_lat_clip = sd_floor_frac, d_lat_clip
 
     def fit(self, Z_train, FP_train):
+        Z_train = np.asarray(Z_train, float)
+        FP_train = np.asarray(FP_train, float)
+        if (Z_train.ndim != 2 or FP_train.ndim != 2 or len(Z_train) < 2
+                or len(Z_train) != len(FP_train) or not Z_train.shape[1] or not FP_train.shape[1]
+                or not np.isfinite(Z_train).all() or not np.isfinite(FP_train).all()
+                or np.any(FP_train < 0)):
+            raise ValueError("Invalid applicability-domain training data")
+        self.k_fit = min(self.k, len(Z_train) - 1)
         self.mu = Z_train.mean(0)
         sd = Z_train.std(0)
         # Floor against the latent's GLOBAL scalar spread, not a per-dimension statistic.
@@ -51,8 +63,8 @@ class ApplicabilityDomain:
         np.fill_diagonal(Dl, np.inf); np.fill_diagonal(Df, np.inf)          # leave-one-out
         # normalise latent distances by sqrt(dim) so d_lat is O(1)
         self.scale = np.sqrt(self.Z.shape[1])
-        self.d_thr_lat = float(np.percentile(_knn_mean(Dl, self.k) / self.scale, self.pct))
-        self.d_thr_fp = float(np.percentile(_knn_mean(Df, self.k), self.pct))
+        self.d_thr_lat = float(np.percentile(_knn_mean(Dl, self.k_fit) / self.scale, self.pct))
+        self.d_thr_fp = float(np.percentile(_knn_mean(Df, self.k_fit), self.pct))
         return self
 
     def distances(self, Z, FP):
@@ -64,19 +76,33 @@ class ApplicabilityDomain:
         zeroes that molecule's whole geometric-mean reward. Clipped, it still scores ~0 but
         the value stays finite and comparable, and the reward keeps a usable gradient.
         Prefer d_fp when you need a hard in/out decision."""
+        if not hasattr(self, "mu"):
+            raise ValueError("Unfitted applicability domain")
+        Z = np.asarray(Z, float)
+        FP = np.asarray(FP, float)
+        if Z.ndim != 2 or Z.shape[1] != len(self.mu):
+            raise ValueError(f'Applicability representation mismatch: expected {len(self.mu)} '
+                             f'features, received {Z.shape}; load the critic-specific AD bundle')
+        if not np.isfinite(Z).all():
+            raise ValueError('Nonfinite applicability features')
+        if (FP.shape != (len(Z), self.FP.shape[1]) or not np.isfinite(FP).all() or np.any(FP < 0)):
+            raise ValueError("Invalid applicability fingerprints")
+        k = getattr(self, "k_fit", self.k)
         Zs = (Z - self.mu) / self.sd
-        d_lat = _knn_mean(_eud(Zs, self.Z), self.k) / self.scale
+        d_lat = _knn_mean(_eud(Zs, self.Z), k) / self.scale
         clip = getattr(self, "d_lat_clip", 50.0)
-        if clip:
+        if clip and self.d_thr_lat > 0:
             d_lat = np.minimum(d_lat, clip * self.d_thr_lat)
-        return (d_lat, _knn_mean(_tan_dist(FP, self.FP), self.k))
+        return (d_lat, _knn_mean(_tan_dist(FP, self.FP), k))
 
     def in_domain(self, Z, FP):
         dl, df = self.distances(Z, FP); return (dl <= self.d_thr_lat) & (df <= self.d_thr_fp)
 
     def expand(self, Z_new, FP_new):
         """Stage 8.2: add newly validated scaffolds to the reference set (thresholds recomputed on next fit)."""
-        self.Z = np.vstack([self.Z, (Z_new - self.mu) / self.sd]); self.FP = np.vstack([self.FP, FP_new])
+        self.distances(Z_new, FP_new)
+        self.Z = np.vstack([self.Z, (np.asarray(Z_new, float) - self.mu) / self.sd])
+        self.FP = np.vstack([self.FP, FP_new])
 
 
 # ---------------------------------------------------------------------------------------
@@ -148,6 +174,10 @@ class BoundingBoxAD:
     """
 
     def __init__(self, percentile: float | None = 1.0, slack: float = 0.0):
+        if percentile is not None and not 0 <= percentile < 50:
+            raise ValueError("Invalid bounding box percentile")
+        if not np.isfinite(slack) or slack < 0:
+            raise ValueError("Invalid bounding box slack")
         self.percentile = percentile
         self.slack = float(slack)
         self.lo = None
@@ -155,6 +185,8 @@ class BoundingBoxAD:
 
     def fit(self, X):
         X = np.asarray(X, float)
+        if X.ndim != 2 or not X.size or not np.isfinite(X).any(axis=0).all() or np.isinf(X).any():
+            raise ValueError("Every descriptor must contain finite reference values")
         if self.percentile is None:
             lo, hi = np.nanmin(X, axis=0), np.nanmax(X, axis=0)
         else:
@@ -172,6 +204,12 @@ class BoundingBoxAD:
         self.n_features_ = X.shape[1]
         return self
 
+    def _query(self, X):
+        X = np.asarray(X, float)
+        if self.lo is None or X.ndim != 2 or X.shape[1] != self.n_features_:
+            raise ValueError("Unfitted bounding box or incompatible descriptors")
+        return X
+
     def violations(self, X) -> np.ndarray:
         """Per-molecule count of features outside the box. 0 means in-domain.
 
@@ -179,7 +217,7 @@ class BoundingBoxAD:
         and "out on 60 of 215" are very different molecules, and the count is what makes a
         graded diagnostic possible even though the reward term itself is 0/1.
         """
-        X = np.asarray(X, float)
+        X = self._query(X)
         below = X < self.lo[None, :]
         above = X > self.hi[None, :]
         # A NaN feature cannot be judged; count it as a violation rather than a pass, which
@@ -201,7 +239,7 @@ class BoundingBoxAD:
         carboxylic acids than anything in the training set". That is the information needed
         to add a counter-term against the exploited channel rather than a generic penalty.
         """
-        X = np.asarray(X, float)
+        X = self._query(X)
         bad = (X < self.lo[None, :]) | (X > self.hi[None, :]) | ~np.isfinite(X)
         counts = bad.sum(axis=0)
         order = np.argsort(-counts)[:top]

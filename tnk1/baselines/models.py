@@ -11,24 +11,40 @@ def tanimoto_sim(A: np.ndarray, B: np.ndarray) -> np.ndarray:
 
 
 class KNNTanimoto:
-    """Model 2.1: similarity-weighted mean of top-k neighbours."""
-    def __init__(self, k=5): self.k = k
-    def fit(self, X, y): self.X, self.y = X, np.asarray(y, float); return self
+    """Similarity-weighted Tanimoto k-NN with a training prior for zero overlap."""
+
+    def __init__(self, k=5, power=1.0):
+        self.k, self.power = int(k), float(power)
+        if self.k < 1 or not np.isfinite(self.power) or self.power <= 0:
+            raise ValueError("k and similarity power must be positive")
+
+    def fit(self, X, y):
+        self.X = np.asarray(X, float)
+        self.y = np.asarray(y, float)
+        if self.X.ndim != 2 or not len(self.X) or self.y.shape != (len(self.X),):
+            raise ValueError("Expected nonempty aligned k-NN inputs")
+        return self
+
     def predict(self, X, return_std=False):
-        S = tanimoto_sim(X, self.X); k = min(self.k, S.shape[1])
+        S = tanimoto_sim(np.asarray(X, float), self.X)
+        k = min(self.k, S.shape[1])
         idx = np.argpartition(-S, k - 1, axis=1)[:, :k]
-        s = np.take_along_axis(S, idx, 1); yy = self.y[idx]
-        mu = (s * yy).sum(1) / np.maximum(s.sum(1), 1e-9)
-        if return_std:
-            return mu, np.sqrt(((s * (yy - mu[:, None]) ** 2).sum(1)) / np.maximum(s.sum(1), 1e-9))
-        return mu
+        s = np.take_along_axis(S, idx, 1) ** getattr(self, "power", 1.0)
+        yy = self.y[idx]
+        w = s.sum(1)
+        mu = np.divide((s * yy).sum(1), w, out=np.full(len(s), self.y.mean()), where=w > 0)
+        if not return_std:
+            return mu
+        var = np.divide((s * (yy - mu[:, None]) ** 2).sum(1), w,
+                        out=np.full(len(s), self.y.var()), where=w > 0)
+        return mu, np.sqrt(np.maximum(var, 1e-12))
 
 
 class ForestWithStd:
     """Model 2.2: RF; std across the individual trees = baseline uncertainty."""
     def __init__(self, **kw):
         from sklearn.ensemble import RandomForestRegressor
-        self.m = RandomForestRegressor(n_estimators=kw.pop("n_estimators", 500), n_jobs=-1, **kw)
+        self.m = RandomForestRegressor(n_estimators=kw.pop("n_estimators", 500), n_jobs=kw.pop("n_jobs", -1), **kw)
     def fit(self, X, y): self.m.fit(X, y); return self
     def predict(self, X, return_std=False):
         per = np.stack([t.predict(X) for t in self.m.estimators_])

@@ -8,8 +8,8 @@ duck-typed methods:
 
 Nothing else in the scoring path knows the critic is a deep ensemble. So replacing the
 critic -- which is the only one of the v3 run's three recommended fixes that changes a
-scientific outcome -- is an adapter, not a rewrite. `PIPELINE_AUDIT.md` and
-`RUN_REPORT_V3_HPC.md` both say so; this module is that adapter.
+scientific outcome -- is an adapter, not a rewrite. `docs/PIPELINE_AUDIT.md` and
+`docs/reports/RUN_REPORT_V3_HPC.md` both say so; this module is that adapter.
 
 WHY REPLACE IT. Over 5 paired outer folds the 10-member multi-task D-MPNN ensemble reaches
 Spearman 0.501 / RMSE 0.954 on TNK1, against 0.686 / 0.675 for a Morgan-count random
@@ -52,13 +52,42 @@ import numpy as np
 from .registry import REGISTRY, build
 
 
+class ScaledRegressor:
+    """Keep preprocessing fitted on this model's training partition."""
+    def __init__(self, name, params, rep):
+        self.name, self.params, self.rep = name, params, rep
+
+    def fit(self, X, y):
+        from .features import dense_columns
+        from ..baselines.features import DescriptorScaler
+        self.dense = dense_columns(self.rep)
+        self.scaler = None
+        if self.dense is not None and np.asarray(self.dense).any():
+            self.scaler = DescriptorScaler().fit(X[:, self.dense])
+        self.m = build(self.name, self.params).fit(self.transform(X), y)
+        return self
+
+    def transform(self, X):
+        if self.scaler is None:
+            return X
+        X = X.copy(); X[:, self.dense] = self.scaler.transform(X[:, self.dense])
+        return X
+
+    def predict(self, X, **kwargs):
+        return self.m.predict(self.transform(X), **kwargs)
+
+    @property
+    def noise_sd(self):
+        return getattr(self.m, 'noise_sd', None)
+
+
 class ZooCritic:
     """A drop-in replacement for `tnk1.uq.ensemble.Ensemble` backed by zoo models.
 
     Parameters
     ----------
     model : str
-        Registry name, e.g. "rf", "tanimoto_gp", "lgbm".
+        Registry name, e.g. "rf_fp", "gp_tanimoto", "lgbm".
     rep : str | None
         Representation key; defaults to the model spec's own.
     params : dict | None
@@ -72,11 +101,15 @@ class ZooCritic:
         learned likelihood noise). "fixed" uses `fixed_sigma_ale` and is for ablations.
     """
 
+    joint_member_covariance = False
+
     def __init__(self, model="rf", rep=None, params=None, min_rows=30,
                  aleatoric="residual", fixed_sigma_ale=0.4, seed=42):
         self.model_name = model
         self.rep = rep or REGISTRY[model].rep
         self.params = dict(params or {})
+        if 'seeded' in REGISTRY[model].tags:
+            self.params.setdefault('random_state', seed)
         self.min_rows = int(min_rows)
         self.aleatoric = aleatoric
         self.fixed_sigma_ale = float(fixed_sigma_ale)
@@ -115,9 +148,12 @@ class ZooCritic:
             X = X[ok]
             if len(y) < self.min_rows:
                 continue
-            m = build(self.model_name, self.params).fit(X, y)
+            if not ok.all():
+                raise ValueError(f'Invalid structure in training rows for {u}')
+            m = ScaledRegressor(self.model_name, self.params, self.rep).fit(X, y)
             self.models_[u] = m
-            self.sigma_ale_[u] = self._estimate_noise(m, X, y)
+            groups = rows.scaffold.values if 'scaffold' in rows else rows.smiles.values
+            self.sigma_ale_[u] = self._estimate_noise(m, X, y, groups)
         if not self.models_:
             raise RuntimeError(
                 f"ZooCritic fitted no model: every target had fewer than {self.min_rows} "
@@ -129,7 +165,7 @@ class ZooCritic:
                 f"{self.n_rows_.get(tnk1, 0)} exact rows. r_pot would be undefined.")
         return self
 
-    def _estimate_noise(self, m, X, y) -> float:
+    def _estimate_noise(self, m, X, y, groups=None) -> float:
         """Aleatoric sd. Never returns 0, because `var_ale = 0` makes the reward's sigma
         penalty vanish and is exactly the fail-open pattern the audit removed."""
         if self.aleatoric == "fixed":
@@ -143,14 +179,13 @@ class ZooCritic:
         # Out-of-bag where available (a forest), else 5-fold CV residuals. IN-SAMPLE
         # residuals would badly understate the noise -- that is the quantity a flexible
         # model drives to zero.
-        oob = getattr(getattr(m, "m", None), "oob_prediction_", None)
-        if oob is not None:
-            return max(float(np.std(np.asarray(y) - np.asarray(oob))), 1e-3)
         try:
-            from sklearn.model_selection import KFold
+            from .selection import group_folds
+            if groups is None:
+                raise ValueError('Scaffold groups are required for a held-out residual scale')
             res = []
-            for tr, va in KFold(5, shuffle=True, random_state=self.seed).split(X):
-                mm = build(self.model_name, self.params).fit(X[tr], y[tr])
+            for tr, va in group_folds(groups):
+                mm = ScaledRegressor(self.model_name, self.params, self.rep).fit(X[tr], y[tr])
                 p = mm.predict(X[va])
                 res.append(np.asarray(y[va]) - np.asarray(p[0] if isinstance(p, tuple) else p))
             return max(float(np.std(np.concatenate(res))), 1e-3)
@@ -238,10 +273,13 @@ class StackedCritic(ZooCritic):
     inside `sigma_epi` moves that signal from a post-hoc filter into the training reward.
     """
 
-    def __init__(self, models=("rf", "tanimoto_gp", "lgbm"), stacker="nnls", rep=None,
+    def __init__(self, models=("rf_fp", "gp_tanimoto", "lgbm"), stacker="nnls", rep=None,
                  params=None, min_rows=30, n_folds=5, seed=42, fixed_sigma_ale=0.4):
+        if not models or len(set(models)) != len(models):
+            raise ValueError("StackedCritic requires distinct registered models")
         super().__init__(model=models[0], rep=rep, params=params, min_rows=min_rows,
                          aleatoric="residual", fixed_sigma_ale=fixed_sigma_ale, seed=seed)
+        self.rep = rep  # None selects each member's own registered representation.
         self.model_names = list(models)
         self.stacker_name = stacker
         self.n_folds = int(n_folds)
@@ -250,8 +288,8 @@ class StackedCritic(ZooCritic):
         self.weights_: dict[str, dict] = {}
 
     def fit(self, df, targets, tnk1=None, latent_rep="ecfp4_count"):
-        from sklearn.model_selection import KFold
-        from ..ensembles.stacking import STACKERS
+        from .selection import group_folds
+        from ..ensembles.stacking import fit_stacker
         from .features import featurize
         self._latent_rep = latent_rep
         self.targets_ = list(targets)
@@ -265,28 +303,36 @@ class StackedCritic(ZooCritic):
                               RuntimeWarning, stacklevel=2)
                 continue
             fitted, oof_cols, names = [], [], []
+            groups = rows.scaffold.values if 'scaffold' in rows else rows.smiles.values
             for name in self.model_names:
                 rep = REGISTRY[name].rep if self.rep is None else self.rep
                 X, ok = featurize(rep, list(rows.smiles))
+                if not ok.all():
+                    raise ValueError(f'Invalid structure in stack training rows for {u}')
                 X, y = X[ok], rows.pact.values[ok]
                 if len(y) < self.min_rows:
                     continue
                 oof = np.full(len(y), np.nan)
-                for tr, va in KFold(min(self.n_folds, len(y)), shuffle=True,
-                                    random_state=self.seed).split(X):
-                    mm = build(name, self.params).fit(X[tr], y[tr])
+                params = dict(self.params)
+                # Models in a heterogeneous stack do not all accept random_state.
+                if 'seeded' in REGISTRY[name].tags:
+                    params.setdefault('random_state', self.seed)
+                else:
+                    params.pop('random_state', None)
+                for tr, va in group_folds(groups, self.n_folds):
+                    mm = ScaledRegressor(name, params, rep).fit(X[tr], y[tr])
                     p = mm.predict(X[va])
                     oof[va] = np.asarray(p[0] if isinstance(p, tuple) else p, float)
                 if not np.isfinite(oof).all():
-                    continue
-                fitted.append((name, rep, build(name, self.params).fit(X, y)))
+                    raise ValueError(f"Incomplete {name} OOF predictions for {u}")
+                fitted.append((name, rep, ScaledRegressor(name, params, rep).fit(X, y)))
                 oof_cols.append(oof)
                 names.append(name)
             if not fitted:
                 continue
             P = np.column_stack(oof_cols)
             yv = rows.pact.values[:len(P)]
-            st = STACKERS[self.stacker_name]().fit(P, yv)
+            st = fit_stacker(self.stacker_name, P, yv, groups, self.seed)
             self.stack_[u] = st
             self.members_[u] = fitted
             w = getattr(st, "weights", None)
@@ -327,10 +373,13 @@ class StackedCritic(ZooCritic):
                 w.append(weights.get(name, 0.0))
             P = np.column_stack(cols)
             good = np.isfinite(P).all(axis=1)
+            if not good.any():
+                continue
             mu[good, j] = st.predict(P[good])
             # weighted spread of the members about the stacked value: the disagreement term
-            wv = np.asarray(w, float)
-            wv = wv / max(wv.sum(), 1e-12)
+            # Signed ridge coefficients are not probability weights.
+            wv = np.abs(np.asarray(w, float))
+            wv = wv / wv.sum() if wv.sum() > 0 else np.full(len(w), 1.0 / len(w))
             dev = (P[good] - mu[good, j][:, None]) ** 2
             sd[good, j] = np.maximum(np.sqrt((dev * wv[None, :]).sum(axis=1)), 1e-6)
             lv[good, j] = 2 * np.log(max(self.sigma_ale_.get(u, self.fixed_sigma_ale), 1e-3))

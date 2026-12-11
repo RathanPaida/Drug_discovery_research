@@ -69,25 +69,21 @@ class NNLSStacker:
             # nnls cannot give a negative intercept, so centring is how an intercept is
             # allowed to go either way: solve on the residual from y's mean and add it back.
             if self.fit_intercept:
-                self.b_ = float(y.mean())
-                w, _ = nnls(P, y - self.b_)
+                w, _ = nnls(P - P.mean(axis=0), y - y.mean())
             else:
                 self.b_, (w, _) = 0.0, nnls(P, y)
         else:
             sol, *_ = np.linalg.lstsq(A, y, rcond=None)
             w, self.b_ = (sol[:-1], float(sol[-1])) if self.fit_intercept else (sol, 0.0)
         s = w.sum()
-        if self.normalize and s > 1e-12:
+        if self.normalize and abs(s) > 1e-12:
             w = w / s
-            # With weights renormalised to sum to 1 the fitted intercept no longer
-            # corresponds to that solution; drop it rather than apply a stale shift.
-            if self.nonneg and self.fit_intercept:
-                self.b_ = float(y.mean() - (P @ w).mean())
-        if s <= 1e-12:
+        if (self.normalize and abs(s) <= 1e-12) or not np.any(w):
             warnings.warn("NNLS put zero weight on every base model; falling back to the "
                           "uniform average. This usually means the OOF matrix is constant "
                           "or misaligned with y.", RuntimeWarning, stacklevel=2)
             w = np.full(P.shape[1], 1.0 / P.shape[1])
+        self.b_ = float(y.mean() - (P @ w).mean()) if self.fit_intercept else 0.0
         self.w_ = w
         return self
 
@@ -111,11 +107,14 @@ class RidgeStacker:
         self.alphas, self.positive = alphas, positive
         self.m_ = None
 
-    def fit(self, P, y):
-        from sklearn.linear_model import RidgeCV
-        n = len(y)
-        cv = min(5, max(2, n // 10))
-        self.m_ = RidgeCV(alphas=list(self.alphas), cv=cv).fit(np.asarray(P, float), y)
+    def fit(self, P, y, groups=None):
+        from sklearn.linear_model import Ridge
+        from sklearn.model_selection import GridSearchCV, GroupKFold
+        cv = min(5, max(2, len(y) // 10))
+        if groups is not None:
+            cv = list(GroupKFold(min(5, len(np.unique(groups)))).split(P, y, groups))
+        self.m_ = GridSearchCV(Ridge(positive=self.positive), {"alpha": list(self.alphas)},
+                               cv=cv, scoring="neg_mean_squared_error", error_score="raise").fit(P, y).best_estimator_
         return self
 
     def predict(self, P):
@@ -162,6 +161,7 @@ class CaruanaSelector:
     def fit(self, P, y):
         P = np.asarray(P, float)
         y = np.asarray(y, float)
+        self.path_ = []
         n_models = P.shape[1]
         counts = np.zeros(n_models)
         running = np.zeros(len(y))
@@ -396,6 +396,15 @@ STACKERS = {
 # ------------------------------------------------------------- the discrete Super Learner
 
 
+def fit_stacker(name, P, y, groups=None, seed=0):
+    stacker = STACKERS[name]()
+    if isinstance(stacker, RidgeStacker):
+        return stacker.fit(P, y, groups=groups)
+    if isinstance(stacker, BaggedCaruana):
+        stacker.seed = seed
+    return stacker.fit(P, y)
+
+
 class DiscreteSuperLearner:
     """Choose, by cross-validation, among EVERY stacker AND every individual base model.
 
@@ -411,8 +420,9 @@ class DiscreteSuperLearner:
     combination -- a 10-member deep ensemble -- that is WORSE than a single plain model
     (Spearman 0.501 against the Morgan-count random forest's 0.686), and used it as the RL
     critic for a full HPC campaign. A discrete super learner makes that outcome
-    structurally impossible: the random forest is itself a candidate, so the selected model
-    can never be worse than the best single member by more than cross-validation noise.
+    avoidable at selection time: the random forest is itself a candidate. This does
+    not guarantee superior performance on new data; evaluate the full selection
+    procedure inside outer folds before making that claim.
 
     It is also the honest answer to "is the stack worth it?". Sometimes the answer is no,
     and a construction that cannot return "no" is not an experiment.
@@ -438,18 +448,30 @@ class DiscreteSuperLearner:
             return -(0.0 if not np.isfinite(r) else float(r))
         raise ValueError(f"unknown metric {self.metric!r}")
 
-    def fit(self, P, y, names=None, groups=None):
+    def fit(self, P, y, names=None, groups=None, *, training_matrices=None):
         from sklearn.model_selection import GroupKFold, KFold
         P = np.asarray(P, float)
         y = np.asarray(y, float)
+        if (P.ndim != 2 or not P.shape[1] or y.shape != (len(P),)
+                or not np.isfinite(P).all() or not np.isfinite(y).all()):
+            raise ValueError("Incomplete OOF library or misaligned labels")
         self.names_ = list(names) if names is not None else [f"m{j}" for j in range(P.shape[1])]
+        if len(set(self.names_)) != P.shape[1] or len(self.names_) != P.shape[1]:
+            raise ValueError("Each prediction column requires a distinct model name")
         n_splits = max(2, min(self.n_splits,
                               len(y) // 5 if groups is None else len(np.unique(groups))))
         folds = list(GroupKFold(n_splits=n_splits).split(P, y, groups) if groups is not None
                      else KFold(n_splits=n_splits, shuffle=True,
                                 random_state=self.seed).split(P))
 
+        if training_matrices is None:
+            training_matrices = [P[tr] for tr, _ in folds]
+        if len(training_matrices) != len(folds) or any(
+                x.shape != P[tr].shape or not np.isfinite(x).all()
+                for x, (tr, _) in zip(training_matrices, folds)):
+            raise ValueError("Incomplete fold-local stacking matrices")
         scores: dict[str, float] = {}
+        predictions = {f"single:{nm}": P[:, j] for j, nm in enumerate(self.names_)}
         # --- candidate set part 1: every individual base model, used alone -------------
         # No fitting needed: a single column IS its own prediction, so its CV risk is just
         # its loss. Evaluated over the same folds so the comparison is paired.
@@ -459,27 +481,37 @@ class DiscreteSuperLearner:
         # --- candidate set part 2: every stacker --------------------------------------
         for sname in (self.candidates or STACKERS):
             ls = []
-            for tr, te in folds:
+            pred = np.full(len(y), np.nan)
+            for features, (tr, te) in zip(training_matrices, folds):
                 try:
-                    st = STACKERS[sname]().fit(P[tr], y[tr])
-                    ls.append(self._loss(y[te], st.predict(P[te])))
+                    fold_groups = None if groups is None else np.asarray(groups)[tr]
+                    st = fit_stacker(sname, features, y[tr], fold_groups, self.seed)
+                    pred[te] = st.predict(P[te])
+                    if not np.isfinite(pred[te]).all():
+                        raise ValueError("Non-finite stack predictions")
+                    ls.append(self._loss(y[te], pred[te]))
                 except Exception as e:
                     warnings.warn(f"candidate {sname} failed on a fold: {e}",
                                   RuntimeWarning)
+            predictions[f"stack:{sname}"] = pred
             scores[f"stack:{sname}"] = float(np.mean(ls)) if len(ls) == len(folds) else float("inf")
 
         self.scores_ = scores
         self.chosen_ = min(scores, key=scores.get)
+        self.oof_prediction_ = predictions[self.chosen_].copy()
         if self.chosen_.startswith("single:"):
             self.col_ = self.names_.index(self.chosen_.split(":", 1)[1])
             self.stacker_ = None
         else:
             self.col_ = None
-            self.stacker_ = STACKERS[self.chosen_.split(":", 1)[1]]().fit(P, y)
+            self.stacker_ = fit_stacker(self.chosen_.split(":", 1)[1], P, y, groups, self.seed)
         return self
 
     def predict(self, P):
         P = np.asarray(P, float)
+        if (self.chosen_ is None or P.ndim != 2 or P.shape[1] != len(self.names_)
+                or not np.isfinite(P).all()):
+            raise ValueError("Missing or incompatible fitted stack inputs")
         return P[:, self.col_] if self.col_ is not None else self.stacker_.predict(P)
 
     def report(self) -> dict:
@@ -538,13 +570,15 @@ def cv_select_stacker(P, y, groups=None, candidates=None, n_splits=5, seed=0,
         ls = []
         for tr, te in folds:
             try:
-                st = STACKERS[name]().fit(P[tr], y[tr])
+                st = fit_stacker(name, P[tr], y[tr], None if groups is None else np.asarray(groups)[tr], seed)
                 ls.append(loss(y[te], st.predict(P[te])))
             except Exception as e:
                 warnings.warn(f"stacker {name} failed on a fold: {e}", RuntimeWarning)
         scores[name] = float(np.mean(ls)) if len(ls) == len(folds) else float("inf")
-    best = min(scores, key=scores.get)
-    return best, scores
+    valid = [n for n, score in scores.items() if np.isfinite(score)]
+    if not valid:
+        raise ValueError("No stacker completed all validation folds")
+    return min(valid, key=scores.get), scores
 
 
 class SuperLearner:
@@ -570,7 +604,7 @@ class SuperLearner:
             self.chosen_ = best
         else:
             self.chosen_ = self.stacker_name
-        self.stacker_ = STACKERS[self.chosen_]().fit(np.asarray(P, float), np.asarray(y, float))
+        self.stacker_ = fit_stacker(self.chosen_, np.asarray(P, float), np.asarray(y, float), groups, self.seed)
         return self
 
     def predict(self, P):

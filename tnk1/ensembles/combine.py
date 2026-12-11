@@ -46,6 +46,18 @@ import numpy as np
 # ------------------------------------------------------------------- moment matching
 
 
+def _mixture_inputs(mu, sigma, w=None):
+    mu, sigma = (np.atleast_2d(np.asarray(a, float)) for a in (mu, sigma))
+    if (mu.ndim != 2 or not mu.size or mu.shape != sigma.shape
+            or not np.isfinite(mu).all() or not np.isfinite(sigma).all() or (sigma < 0).any()):
+        raise ValueError("Expected aligned finite member predictions and nonnegative scales")
+    weights = np.ones(len(mu)) if w is None else np.asarray(w, float)
+    if (weights.shape != (len(mu),) or not np.isfinite(weights).all()
+            or (weights < 0).any() or weights.sum() <= 0):
+        raise ValueError("Mixture weights must be finite, nonnegative and have positive total")
+    return mu, sigma, weights / weights.sum()
+
+
 def moment_match(mu, sigma, w=None) -> dict:
     """Combine member Gaussians into one Gaussian by matching the first two moments.
 
@@ -69,13 +81,7 @@ def moment_match(mu, sigma, w=None) -> dict:
     model disagreement, which the generator can exploit, as opposed to assay noise, which
     it cannot.
     """
-    mu = np.atleast_2d(np.asarray(mu, float))
-    sigma = np.atleast_2d(np.asarray(sigma, float))
-    K = mu.shape[0]
-    w = np.full(K, 1.0 / K) if w is None else np.asarray(w, float)
-    if w.sum() <= 0:
-        raise ValueError("combination weights sum to zero")
-    w = w / w.sum()
+    mu, sigma, w = _mixture_inputs(mu, sigma, w)
     mu_s = (w[:, None] * mu).sum(0)
     var_ale = (w[:, None] * np.maximum(sigma, 0.0) ** 2).sum(0)
     var_epi = (w[:, None] * (mu - mu_s[None, :]) ** 2).sum(0)
@@ -88,8 +94,8 @@ def precision_weighted(mu, sigma):
     """Inverse-variance weighting. PROVIDED FOR COMPARISON, NOT RECOMMENDED -- see module
     docstring: it is optimal only for unbiased, uncorrelated members, and neither holds
     here."""
-    mu = np.atleast_2d(np.asarray(mu, float))
-    prec = 1.0 / np.maximum(np.atleast_2d(np.asarray(sigma, float)) ** 2, 1e-12)
+    mu, sigma, _ = _mixture_inputs(mu, sigma)
+    prec = 1.0 / np.maximum(sigma ** 2, 1e-12)
     tot = prec.sum(0)
     return {"mu": (mu * prec).sum(0) / tot, "sigma": np.sqrt(1.0 / tot)}
 
@@ -112,15 +118,12 @@ def mixture_logpdf(y, mu, sigma, w=None):
     """
     from scipy.special import logsumexp
     y = np.asarray(y, float)
-    mu = np.atleast_2d(np.asarray(mu, float))
-    sigma = np.atleast_2d(np.asarray(sigma, float))
-    K = mu.shape[0]
-    w = np.full(K, 1.0 / K) if w is None else np.asarray(w, float)
-    w = np.maximum(w, 0.0)
-    w = w / max(w.sum(), 1e-12)
+    mu, sigma, w = _mixture_inputs(mu, sigma, w)
+    if y.shape != (mu.shape[1],) or not np.isfinite(y).all():
+        raise ValueError("Observed labels do not align with the mixture")
     lp = _norm_logpdf(y[None, :], mu, sigma)                    # (K, n)
     with np.errstate(divide="ignore"):
-        lw = np.log(np.maximum(w, 1e-300))[:, None]
+        lw = np.log(w)[:, None]
     return logsumexp(lp + lw, axis=0)
 
 
@@ -138,12 +141,11 @@ def mixture_crps(y, mu, sigma, w=None, n_grid=0) -> float:
     """
     from scipy.stats import norm
     y = np.asarray(y, float)
-    mu = np.atleast_2d(np.asarray(mu, float))
-    sd = np.maximum(np.atleast_2d(np.asarray(sigma, float)), 1e-9)
-    K = mu.shape[0]
-    w = np.full(K, 1.0 / K) if w is None else np.asarray(w, float)
-    w = np.maximum(w, 0.0)
-    w = w / max(w.sum(), 1e-12)
+    mu, sd, w = _mixture_inputs(mu, sigma, w)
+    if y.shape != (mu.shape[1],) or not np.isfinite(y).all():
+        raise ValueError("Observed labels do not align with the mixture")
+    sd = np.maximum(sd, 1e-9)
+    K = len(mu)
 
     def A(m, s):
         """E|X - 0| for X ~ N(m, s^2) = 2 s phi(m/s) + m (2 Phi(m/s) - 1)."""

@@ -1,53 +1,13 @@
-"""Stage 2b: benchmark the whole model zoo on TNK1, leakage-safe, with honest statistics.
+"""Nested scaffold CV on exact TNK1 development rows.
 
-    python scripts/run_stage2b_zoo.py --version v3 --tag core
-    python scripts/run_stage2b_zoo.py --version v3 --models rf,svr_rbf,gp_minmax --repeats 10
-    python scripts/run_stage2b_zoo.py --list
-
-WHY THIS STAGE EXISTS
----------------------
-`scripts/run_stage2_baselines.py` evaluates four hardcoded models on ONE representation
-and reports a single held-out fold repeated over 5 seeds. `RUN_REPORT_V3_HPC.md` section
-4.3 calls that out itself: "stage2_baselines.csv and stage4_uq_comparison.csv report
-n = 45, a single held-out fold repeated over seeds. Only [the paired 5-fold critic
-comparison] supports a claim about model ranking."
-
-This stage replaces that with a proper sweep: every registered model x its representation,
-nested cross-validation with hyperparameters chosen on INNER folds only, repeated CV for
-statistical power, and paired tests against a pre-nominated incumbent.
-
-THE THREE THINGS THAT MAKE THE NUMBER TRUSTWORTHY
--------------------------------------------------
-1. **Nested CV.** Cawley & Talbot, "On Over-fitting in Model Selection and Subsequent
-   Selection Bias in Performance Evaluation", JMLR 11:2079-2107 (2010), find that
-   model-selection overfitting is "often of comparable magnitude to differences in
-   performance between learning algorithms". At N=172 over a ~20-model sweep, that is the
-   size of the 0.686-vs-0.501 Spearman gap this project is building conclusions on. If
-   hyperparameters are chosen anywhere a test fold can see, the sweep manufactures its own
-   winner.
-2. **Repeated CV.** A single 5-fold partition of 172 molecules has large variance, and the
-   exact Wilcoxon signed-rank test over 5 folds has a p-value FLOOR of 2/2^5 = 0.0625 --
-   it cannot report p < 0.05 at all. `--repeats 10` gives 50 fold scores, which can.
-3. **One pre-nominated incumbent.** With 20 models there are 190 pairwise comparisons and
-   the best of 20 beats its own honest estimate by roughly the spread of the 20. This
-   stage therefore tests every challenger against ONE incumbent (`--incumbent`, default
-   `rf`, the strongest model this project has found) under Holm correction: 19 comparisons,
-   not 190.
-
-OUTPUTS
--------
-    runs/stage2b_zoo_folds.csv     one row per (model, repeat, fold): metrics + params
-    runs/stage2b_zoo_summary.csv   per model: mean +- sd over all folds, paired tests
-    runs/stage2b_zoo_oof.csv       per-row out-of-fold predictions, per model
-    runs/stage2b_zoo.json          environment, availability, verdict, provenance
-
-`stage2b_zoo_oof.csv` is the input to Stage 4b (stacking), and it is produced here rather
-than there so the meta-learner can only ever see predictions made by models that did not
-see the row.
+Repeat zero reuses frozen folds. Later repeats measure split sensitivity on the
+same compounds. Paired statistics are approximate. The OOF file is diagnostic.
+Stage 4b independently refits its entire stack inside every outer training fold.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 import time
@@ -59,28 +19,19 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import tnk1.zoo as Z  # noqa: E402
-from tnk1.evaluation.stats import (corrected_resampled_ttest, holm,  # noqa: E402
-                                   paired_seed_test)
-from tnk1.zoo import benchmark as B, features as FZ  # noqa: E402
-from tnk1.utils.common import load_config, read_table, seed_everything, verify_locked  # noqa: E402
+from tnk1.context import Ctx
+from tnk1.evaluation.stats import adjust_comparisons, corrected_resampled_ttest
+from tnk1.zoo import benchmark as B, features as FZ
+from tnk1.zoo.registry import BASELINE_MODELS
+from tnk1.utils.common import seed_everything, sha256_file
 
 
-def build_folds(splits, keys, repeat, seed):
-    """Outer folds for one repeat.
-
-    Repeat 0 uses the FROZEN splits verbatim, so this stage's first repeat is directly
-    comparable with `runs/stage4_oof_predictions.csv` and with `compare_critic.py`.
-    Later repeats re-draw scaffold-grouped folds with a different seed, which is where the
-    statistical power comes from.
-    """
+def build_folds(splits, keys, repeat, seed, scaffolds=None):
     if repeat == 0:
         return B.folds_from_splits(splits, keys)
     from tnk1.data.splits import nested_scaffold_cv
-    # Re-split on the same scaffold groups so the grouping property is preserved; only the
-    # assignment of groups to folds changes.
-    import pandas as _pd
-    scaf = _pd.Series(keys).map(_SCAFFOLD_OF).values
-    cv = nested_scaffold_cv(scaf, 5, 3, seed=seed + 1000 * repeat)
+    cv = nested_scaffold_cv(np.asarray(scaffolds), len(splits["cv"]),
+                            len(splits["cv"][0]["inner"]), seed=seed + 1000 * repeat)
     out = []
     for f in cv:
         out.append(B.FoldSpec(
@@ -89,29 +40,25 @@ def build_folds(splits, keys, repeat, seed):
     return out
 
 
-_SCAFFOLD_OF: dict = {}
-
-
-def main(argv=None) -> int:
+def main(argv=None, *, baselines=False) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", default=None)
     ap.add_argument("--version", default="v3")
     ap.add_argument("--models", default=None,
                     help="comma-separated registry names; default: every model tagged --tag")
-    ap.add_argument("--tag", default="core", help="shortlist tag (core|slow|probe|control)")
+    ap.add_argument("--tag", default=None, help="shortlist tag (core|slow|probe|control)")
     ap.add_argument("--rep", default=None,
                     help="override every model's representation (for a representation sweep)")
     ap.add_argument("--repeats", type=int, default=1,
-                    help="repeated CV. 1 reuses the frozen splits only; use 10 for the "
-                         "statistics to have power (see the module docstring)")
-    ap.add_argument("--incumbent", default="rf",
+                    help="Repeat 0 uses the frozen folds. Additional repeats vary scaffold assignment.")
+    ap.add_argument("--incumbent", default="rf_fp" if baselines else "rf",
                     help="the single model every challenger is tested against")
     ap.add_argument("--inner-metric", default="rmse", choices=["rmse", "mae", "spearman"])
     ap.add_argument("--no-tune", action="store_true", help="skip the inner-fold search")
     ap.add_argument("--scaler", default="robust", choices=["robust", "cdf"])
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--out", default=None, help="default: <runs>/stage2b_zoo")
+    ap.add_argument("--out", default=None, help="Output path stem, without extension")
     ap.add_argument("--list", action="store_true", help="print the registry and exit")
     a = ap.parse_args(argv)
 
@@ -126,34 +73,36 @@ def main(argv=None) -> int:
             print(f"  {n:22} {FZ.REGISTRY[n].kind:8} {st}")
         return 0
 
-    cfg = load_config(a.config)
-    proc, runs = Path(cfg["paths"]["processed"]), Path(cfg["paths"]["runs"])
-    runs.mkdir(parents=True, exist_ok=True)
-    stem = Path(a.out) if a.out else runs / "stage2b_zoo"
-
-    # ---- the frozen table and splits, exactly as compare_critic.py uses them ----------
-    tbl = proc / f"kinome_long_{a.version}.parquet"
-    sha = verify_locked(tbl)
-    df = read_table(tbl)
-    splits = json.loads((proc / f"splits_{a.version}.json").read_text())
-    tnk1 = cfg["targets"]["tnk1"]
-
-    t = df[(df.uniprot_id == tnk1) & (df.censored == 0) & df.inchikey_block1.isin(splits["dev_keys"])].reset_index(drop=True)
+    if a.repeats < 1:
+        ap.error("--repeats must be positive")
+    if a.models and a.tag:
+        ap.error("Choose either --models or --tag")
+    ctx = Ctx(a.config, a.version, "cpu")
+    stem = Path(a.out) if a.out else ctx.runs / ("stage2_baselines" if baselines else "stage2b_zoo")
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    summary_path = f"{stem}.csv" if baselines else f"{stem}_summary.csv"
+    sha, splits = ctx.sha, ctx.splits
+    t = ctx.tnk1_rows(ctx.dev_keys, censored=False).reset_index(drop=True)
     y = t.pact.values.astype(float)
     keys = t.inchikey_block1.values
     smiles = list(t.smiles)
-    _SCAFFOLD_OF.update(dict(zip(keys, t.scaffold.values)))
     print(f"[zoo] TNK1 exact rows {len(t)} | unique compounds {len(set(keys))} | "
           f"dataset {sha[:12]}")
 
     # ---- which models ----------------------------------------------------------------
-    names = ([m.strip() for m in a.models.split(",") if m.strip()] if a.models
-             else (list(Z.REGISTRY) if a.tag == "all" else Z.shortlist(a.tag, only_available=False)))
+    if a.models is not None:
+        names = [m.strip() for m in a.models.split(",") if m.strip()]
+    elif baselines and not a.tag:
+        names = list(BASELINE_MODELS)
+    else:
+        names = list(Z.REGISTRY) if a.tag == "all" else Z.shortlist(a.tag or "core", only_available=False)
+    if not names or len(names) != len(set(names)) or set(names) - Z.REGISTRY.keys():
+        ap.error("Select distinct registered models. See --list.")
     avail = Z.available(names)
     runnable = [n for n in names if avail[n] == "ok"]
     skipped = {n: avail[n] for n in names if avail[n] != "ok"}
-    if skipped and a.tag == "all":
-        raise SystemExit(f"Full zoo requires every dependency: {skipped}")
+    if skipped and (a.tag == "all" or a.models):
+        raise SystemExit(f"Requested models require missing dependencies: {skipped}")
     if skipped:
         print(f"[zoo] SKIPPING {len(skipped)} model(s) for missing dependencies:")
         for n, why in skipped.items():
@@ -182,29 +131,33 @@ def main(argv=None) -> int:
 
     # ---- the sweep -------------------------------------------------------------------
     all_rows, oof_by_model = [], {}
-    for rep_i in range(max(1, a.repeats)):
-        folds = build_folds(splits, keys, rep_i, a.seed)
+    expected = 0
+    for rep_i in range(a.repeats):
+        folds = build_folds(splits, keys, rep_i, a.seed, t.scaffold.values)
+        B.validate_folds(folds, len(t), t.scaffold.values, require_complete=True)
+        expected += len(folds)
         tag = f"repeat {rep_i + 1}/{a.repeats}"
         print(f"\n[zoo] === {tag}: {len(folds)} outer folds "
               f"({[len(f.test) for f in folds]} test rows) ===")
         seed_everything(a.seed + rep_i)
         rows, oofs = B.run_sweep(
             runnable, X_of, y, folds, seed=a.seed + rep_i,
-            tune=not a.no_tune, inner_metric=a.inner_metric,
+            tune=not a.no_tune, inner_metric=a.inner_metric, scaler=a.scaler,
             log=lambda s: print(f"[zoo]   {s}"))
         for r in rows:
             r["repeat"] = rep_i
         all_rows.extend(rows)
-        # Keep repeat 0's OOF predictions as the ones Stage 4b stacks: they come from the
-        # frozen splits, so they are paired with the deep ensemble's own OOF artifact.
         if rep_i == 0:
             oof_by_model = oofs
 
     F = pd.DataFrame(all_rows)
     F.to_csv(f"{stem}_folds.csv", index=False)
     ok = F[F.get("status") == "ok"].copy()
+    counts = ok.groupby("model").size()
+    incomplete = [n for n in runnable if counts.get(n, 0) != expected]
+    ok = ok[~ok.model.isin(incomplete)]
     if ok.empty:
-        raise SystemExit("[zoo] every model failed; see the status column in "
+        raise SystemExit("[zoo] no model completed every fold. Inspect "
                          f"{stem}_folds.csv")
 
     # ---- summary ---------------------------------------------------------------------
@@ -216,7 +169,8 @@ def main(argv=None) -> int:
     S.columns = [f"{m}_{s}" for m, s in S.columns]
     S["n_folds"] = g.size()
     S["seconds_total"] = g["seconds"].sum() if "seconds" in ok.columns else np.nan
-    S = S.sort_values("spearman_mean", ascending=False)
+    S["evaluation"] = "development_nested_scaffold_cv"
+    S = S.sort_values("rmse_mean")
 
     print("\n[zoo] === per-fold mean over "
           f"{ok.repeat.nunique()} repeat(s) x {ok.fold.nunique()} folds ===")
@@ -229,79 +183,61 @@ def main(argv=None) -> int:
                "n_compounds": int(len(set(keys))), "repeats": int(a.repeats),
                "incumbent": a.incumbent, "inner_metric": a.inner_metric,
                "tuned": not a.no_tune, "scaler": a.scaler,
-               "models_requested": names, "models_run": runnable,
+               "models_requested": names, "models_run": list(S.index), "incomplete": incomplete,
+               "split_sha256": hashlib.sha256((ctx.proc / f"splits_{a.version}.json").read_bytes()).hexdigest(),
+               "seed": a.seed, "evaluation": "development_nested_scaffold_cv",
+               "target": "pooled exact TNK1 pActivity", "representation_override": a.rep,
+               "primary_metric": "rmse", "final_test_used": False,
+               "inference_note": "Approximate paired tests. Repeats reuse development compounds.",
                "models_skipped": skipped, "comparisons": {}}
 
     if a.incumbent in set(ok.model):
         inc = ok[ok.model == a.incumbent].set_index(["repeat", "fold"]).sort_index()
-        pvals, order = [], []
-        print(f"\n[zoo] === paired against the incumbent `{a.incumbent}` "
-              f"(Nadeau-Bengio corrected, k=5) ===")
         for name in sorted(set(ok.model) - {a.incumbent}):
             ch = ok[ok.model == name].set_index(["repeat", "fold"]).sort_index()
-            common = inc.index.intersection(ch.index)
-            if len(common) < 3:
-                continue
-            c = {}
-            for metric, higher_better in (("spearman", True), ("rmse", False)):
-                x = ch.loc[common, metric].values
-                z = inc.loc[common, metric].values
-                # sign convention: positive = the CHALLENGER is better
-                d = (x - z) if higher_better else (z - x)
-                c[metric] = {
-                    **corrected_resampled_ttest(d, np.zeros_like(d), k_folds=5),
-                    "wilcoxon": paired_seed_test(x, z)["p_wilcoxon"],
-                }
-            verdict["comparisons"][name] = c
-            pvals.append(c["spearman"]["p"])
-            order.append(name)
-            arrow = "CHALLENGER better" if c["spearman"]["mean_diff"] > 0 else "incumbent better"
-            print(f"  {name:24} d_rho {c['spearman']['mean_diff']:+.4f}  "
-                  f"p={c['spearman']['p']:.4f}  n={c['spearman']['n']:3}  {arrow}")
-        if pvals:
-            for name, padj in zip(order, holm(pvals)):
-                verdict["comparisons"][name]["spearman"]["p_holm"] = float(padj)
-            sig = [n for n, p in zip(order, holm(pvals))
-                   if p < 0.05 and verdict["comparisons"][n]["spearman"]["mean_diff"] > 0]
-            print(f"\n[zoo] beats `{a.incumbent}` on Spearman after Holm correction "
-                  f"({len(order)} comparisons): {sig or 'none'}")
-            verdict["beats_incumbent_holm"] = sig
-    else:
-        print(f"\n[zoo] incumbent `{a.incumbent}` was not run; no paired tests. "
-              f"Pass --models including it, or --incumbent <one that ran>.")
+            comparisons = {}
+            for metric in ("rmse", "spearman"):
+                d = (inc[metric] - ch[metric]).values * (1 if metric == "rmse" else -1)
+                if len(d) >= 3 and np.isfinite(d).all():
+                    comparisons[metric] = corrected_resampled_ttest(
+                        d, np.zeros_like(d), n_train=inc.train_n.sum(), n_test=inc.n.sum())
+                    comparisons[metric]["fold_wins"] = int((d > 0).sum())
+            verdict["comparisons"][name] = comparisons
+        for metric in ("rmse", "spearman"):
+            valid = {n: c[metric] for n, c in verdict["comparisons"].items() if metric in c}
+            adjust_comparisons(valid.values())
+            winners = [n for n, c in valid.items() if c["p_holm"] is not None
+                       and c["p_holm"] < .05 and c["mean_diff"] > 0]
+            verdict[f"beats_incumbent_holm_{metric}"] = winners
+            if metric == "spearman":
+                verdict["beats_incumbent_holm"] = winners
 
-    if a.repeats < 10:
-        print(f"\n[zoo] NOTE repeats={a.repeats}. The exact Wilcoxon floor at "
-              f"{ok.fold.nunique()} folds is p >= {2 / 2 ** ok.fold.nunique():.4f}; the "
-              f"corrected t-test above is the one with power. Use --repeats 10 for a "
-              f"result to quote.")
-
-    # ---- out-of-fold predictions, for Stage 4b --------------------------------------
     if oof_by_model:
         recs = []
-        for name, o in oof_by_model.items():
+        for name in S.index:
+            o = oof_by_model[name]
             for i in np.where(o["filled"])[0]:
                 recs.append({"model": name, "row": int(i), "key": keys[i],
-                             "fold": int(o["fold"][i]), "y": float(y[i]),
+                             "fold": int(o["fold"][i]), "assay": t.standard_type.iloc[i], "y": float(y[i]),
                              "mu": float(o["mu"][i]),
                              "sigma": (float(o["sigma"][i])
                                        if np.isfinite(o["sigma"][i]) else np.nan)})
         pd.DataFrame(recs).to_csv(f"{stem}_oof.csv", index=False)
+        verdict["oof_sha256"] = sha256_file(f"{stem}_oof.csv")
 
-    best = S.index[0]
-    verdict["best_by_spearman"] = best
-    verdict["best_spearman"] = float(S.loc[best, "spearman_mean"])
-    verdict["summary"] = {m: {c: float(S.loc[m, c]) for c in show if c in S.columns}
-                          for m in S.index}
-    S.to_csv(f"{stem}_summary.csv")
-    Path(f"{stem}.json").write_text(json.dumps(verdict, indent=2, default=float))
-
-    print(f"\n[zoo] best by Spearman: {best} ({S.loc[best, 'spearman_mean']:.3f})")
-    print(f"[zoo] wrote {stem}_folds.csv")
-    print(f"[zoo] wrote {stem}_summary.csv")
-    if oof_by_model:
-        print(f"[zoo] wrote {stem}_oof.csv   <- Stage 4b stacks this")
-    print(f"[zoo] wrote {stem}.json")
+    verdict["best_by_rmse"] = S.index[0]
+    verdict["best_rmse"] = float(S.rmse_mean.iloc[0])
+    rho = S.spearman_mean.dropna()
+    verdict["best_by_spearman"] = rho.idxmax() if len(rho) else None
+    verdict["best_spearman"] = float(rho.max()) if len(rho) else None
+    verdict["summary"] = json.loads(S[show].to_json(orient="index"))
+    S.to_csv(summary_path)
+    Path(f"{stem}.json").write_text(json.dumps(verdict, indent=2, allow_nan=False))
+    print(f"[zoo] Lowest mean development RMSE: {S.index[0]} ({S.rmse_mean.iloc[0]:.3f})")
+    print(f"[zoo] wrote {summary_path}, {stem}_folds.csv, {stem}_oof.csv and {stem}.json")
+    if incomplete:
+        print(f"[zoo] Incomplete models excluded from ranking: {incomplete}")
+        return 1
     return 0
 
 

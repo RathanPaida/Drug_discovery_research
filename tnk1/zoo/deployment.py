@@ -1,22 +1,15 @@
-"""Deploy the selected TNK1 predictor; off-target predictions remain explicitly neural."""
+"""Deploy a selected TNK1 predictor with an explicit companion off-target panel."""
 import pickle
 import numpy as np
-from .features import featurize
+from .selection import MolecularMember
 
-class FittedMember:
+class FittedMember(MolecularMember):
+    """Legacy pickle/constructor compatibility; prediction lives in MolecularMember."""
     def __init__(self, name, model, dense, scaler):
-        self.name, self.model, self.dense, self.scaler = name, model, dense, scaler
-    def predict(self, smiles):
-        from .registry import REGISTRY
-        X, ok = featurize(REGISTRY[self.name].rep, smiles)
-        if not ok.all():
-            raise ValueError("Invalid structure in deployed critic")
-        if self.scaler is not None:
-            X = X.copy(); X[:, self.dense] = self.scaler.transform(X[:, self.dense])
-        p = self.model.predict(X)
-        return np.asarray(p[0] if isinstance(p, tuple) else p)
+        super().__init__(name=name, model=model, dense=dense, scaler=scaler)
 
 class SelectedPredictor:
+    joint_member_covariance = False
     def __init__(self, bundle, neural, target):
         self.bundle, self.neural, self.target = bundle, neural, target
     def latent(self, smiles):
@@ -33,7 +26,7 @@ class SelectedPredictor:
         P = np.column_stack(cols)
         pred = self.bundle['dsl'].predict(P)
         # Cross-architecture spread is an empirical disagreement penalty, not a
-        # posterior uncertainty guarantee. Preserve all neural off-target members.
+        # posterior uncertainty guarantee. Preserve the companion off-target marginals.
         spread = np.std(P, axis=1)
         offsets = np.linspace(-1, 1, len(mu)); offsets /= max(offsets.std(), 1e-6)
         mu = mu.copy(); lv = lv.copy()
@@ -60,39 +53,33 @@ class SelectedPredictor:
 BACKENDS = ('ensemble', 'selected', 'zoo', 'zoo_stack')
 
 
-def _zoo_panel(C):
-    """TNK1 plus the off-target panel, in the order `tnk1.rl.scorer` asks for them."""
-    return [C.tnk1] + list(C.cfg['offtarget_panel'])
-
-
 def load_predictor(C):
-    from ..uq.ensemble import Ensemble
-    neural = Ensemble(C.cfg, C.store, C.desc_store(), C.proc / 'ensemble', C.device)
     crit = C.cfg.get('critic', {})
     backend = crit.get('backend', 'ensemble')
-    if backend == 'ensemble':
-        return neural
     if backend not in BACKENDS:
         raise ValueError(
             f"Unsupported production critic {backend!r}; use one of {', '.join(BACKENDS)}")
-    if backend in ('zoo', 'zoo_stack'):
-        # Fitted on the leakage-safe kinome table: `kinome_train_df` removes the TNK1 TEST
-        # compounds from every kinase, so an off-target model cannot see a held-out
-        # structure. Reward-time only -- nothing is cached, because a critic pickled
-        # against one split and loaded under another is the leak this guards against.
-        from .critic import StackedCritic, ZooCritic
-        panel = _zoo_panel(C)
-        train = C.kinome_train_df()
-        if backend == 'zoo':
-            c = ZooCritic(model=crit.get('zoo_model', 'rf'),
-                          min_rows=int(crit.get('min_rows', 30)),
-                          aleatoric=crit.get('zoo_aleatoric', 'residual'))
-        else:
-            c = StackedCritic(models=tuple(crit.get('zoo_models', ('rf', 'tanimoto_gp', 'lgbm'))),
-                              stacker=crit.get('zoo_stacker', 'nnls'),
-                              min_rows=int(crit.get('min_rows', 30)))
-        return c.fit(train, panel, tnk1=C.tnk1)
-    b = pickle.loads((C.proc / 'selected_predictor.pkl').read_bytes())
-    if b['dataset_sha256'] != C.sha:
-        raise ValueError('Selected critic belongs to a different dataset')
-    return SelectedPredictor(b, neural, C.tnk1)
+    if backend == 'ensemble':
+        from ..uq.ensemble import Ensemble
+        return Ensemble.from_context(C)
+    # ZooCritic and StackedCritic are fitted offline by production.fit_bundle.
+    from .production import load_bundle
+    return load_bundle(C, backend)['predictor']
+
+
+def load_scoring_stack(C, *, include_metadata=False):
+    """Load a predictor together with its own calibration and applicability model."""
+    backend = C.cfg.get('critic', {}).get('backend', 'ensemble')
+    if backend != 'ensemble':
+        if backend not in BACKENDS:
+            raise ValueError(f'Unknown critic backend {backend!r}; choose from {BACKENDS}')
+        from .production import load_bundle
+        b = load_bundle(C, backend)
+        stack = (b['predictor'], b['calibrator'], b['ad'])
+        return (*stack, b['metadata']) if include_metadata else stack
+    predictor = load_predictor(C)
+    cal = pickle.loads((C.proc / "calibrator.pkl").read_bytes())
+    ad = pickle.loads((C.proc / "ad.pkl").read_bytes())
+    if any(getattr(obj, "ensemble_sha", None) != predictor.manifest_sha for obj in (cal, ad)):
+        raise ValueError("Ensemble calibration or applicability domain is stale. Rerun Stage 4 calibrate.")
+    return (predictor, cal, ad, {}) if include_metadata else (predictor, cal, ad)

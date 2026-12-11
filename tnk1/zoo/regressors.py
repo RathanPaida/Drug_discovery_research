@@ -22,8 +22,10 @@ feeds `r_pot`'s uncertainty penalty and the conformal interval.
 """
 from __future__ import annotations
 
+import os
 import numpy as np
 
+from ..baselines.models import KNNTanimoto as KNNTanimotoStd
 from .registry import ModelSpec, register
 
 
@@ -45,8 +47,8 @@ class _Sk:
             return self.est.predict(X)
         if self._std == "native":
             return self.est.predict(X, return_std=True)
-        mu = self.est.predict(X)
-        return mu, np.zeros(len(mu))
+        # A point estimator has no predictive standard deviation to report.
+        return self.est.predict(X)
 
 
 # ------------------------------------------------------------------------- tree models
@@ -66,12 +68,12 @@ class ForestStd:
     """
 
     def __init__(self, n_estimators=500, max_features=0.3, min_samples_leaf=1,
-                 random_state=0, oob_score=True, **kw):
+                 random_state=0, oob_score=True, n_jobs=-1, **kw):
         from sklearn.ensemble import RandomForestRegressor
         self.m = RandomForestRegressor(
             n_estimators=n_estimators, max_features=max_features,
             min_samples_leaf=min_samples_leaf, random_state=random_state,
-            oob_score=oob_score, bootstrap=True, n_jobs=-1, **kw)
+            oob_score=oob_score, bootstrap=True, n_jobs=n_jobs, **kw)
 
     def fit(self, X, y):
         self.m.fit(X, y)
@@ -94,12 +96,12 @@ class ExtraTreesStd(ForestStd):
     """
 
     def __init__(self, n_estimators=500, max_features=0.3, min_samples_leaf=1,
-                 random_state=0, **kw):
+                 random_state=0, n_jobs=-1, **kw):
         from sklearn.ensemble import ExtraTreesRegressor
         self.m = ExtraTreesRegressor(
             n_estimators=n_estimators, max_features=max_features,
             min_samples_leaf=min_samples_leaf, random_state=random_state,
-            bootstrap=True, oob_score=True, n_jobs=-1, **kw)
+            bootstrap=True, oob_score=True, n_jobs=n_jobs, **kw)
 
 
 class QuantileForest:
@@ -171,6 +173,11 @@ register(ModelSpec("extratrees", lambda p: ExtraTreesStd(**p), rep="ecfp4_desc20
                    grid={"max_features": ["sqrt", 0.3, 0.5], "min_samples_leaf": [1, 3]},
                    gives_std=True, family="tree", cost=1.0, needs=("sklearn",),
                    cite="Geurts et al. 2006", tags=("core", "seeded")))
+register(ModelSpec("extratrees_fp", lambda p: ExtraTreesStd(**p), rep="ecfp4_count",
+                   grid={"max_features": ["sqrt", 0.3, 1.0], "min_samples_leaf": [1, 3]},
+                   gives_std=True, family="tree", cost=1.0, needs=("sklearn",),
+                   cite="Geurts et al. 2006; fingerprint-only representation control",
+                   tags=("core", "seeded")))
 register(ModelSpec("qrf", lambda p: QuantileForest(**p), rep="ecfp4_desc200",
                    grid={"min_samples_leaf": [3, 5, 10]},
                    gives_std=True, family="tree", cost=1.2, needs=("sklearn",),
@@ -180,11 +187,19 @@ register(ModelSpec("qrf", lambda p: QuantileForest(**p), rep="ecfp4_desc200",
 # ---------------------------------------------------------------------- boosted trees
 
 
+def _limit_threads(kw, parameter):
+    if "SLURM_CPUS_PER_TASK" in os.environ:
+        cpus = max(1, int(os.environ["SLURM_CPUS_PER_TASK"]))
+        requested = kw.get(parameter)
+        kw[parameter] = min(cpus, requested) if requested and requested > 0 else cpus
+
+
 def _xgb(p):
     from xgboost import XGBRegressor
     kw = dict(n_estimators=500, subsample=0.8, colsample_bytree=0.7, tree_method="hist",
               max_depth=5, learning_rate=0.03, reg_lambda=1.0)
     kw.update(p)
+    _limit_threads(kw, "n_jobs")
     return _Sk(XGBRegressor(**kw))
 
 
@@ -193,6 +208,7 @@ def _lgbm(p):
     kw = dict(n_estimators=600, learning_rate=0.03, num_leaves=15, min_child_samples=5,
               subsample=0.8, subsample_freq=1, colsample_bytree=0.7, verbose=-1)
     kw.update(p)
+    _limit_threads(kw, "n_jobs")
     return _Sk(LGBMRegressor(**kw))
 
 
@@ -201,7 +217,24 @@ def _catboost(p):
     kw = dict(iterations=600, learning_rate=0.03, depth=6, verbose=0,
               allow_writing_files=False)
     kw.update(p)
+    _limit_threads(kw, "thread_count")
     return _Sk(CatBoostRegressor(**kw))
+
+
+def _histgb(p):
+    from sklearn.ensemble import HistGradientBoostingRegressor
+    kw = dict(max_iter=250, learning_rate=0.05, min_samples_leaf=5,
+              max_leaf_nodes=7, l2_regularization=1.0, early_stopping=False)
+    kw.update(p)
+    return _Sk(HistGradientBoostingRegressor(**kw))
+
+
+register(ModelSpec('histgb_desc', _histgb, rep='rdkit_desc_200',
+                   grid={'max_leaf_nodes': [3, 7, 15], 'min_samples_leaf': [5, 10],
+                         'l2_regularization': [1.0, 10.0]},
+                   family='boost', cost=0.8, needs=('sklearn',),
+                   cite='Histogram gradient boosting with small-data regularization; no random early-stopping holdout',
+                   tags=('probe', 'seeded')))
 
 
 class NGBoostStd:
@@ -323,22 +356,22 @@ def _ard(p):
     return _Sk(ARDRegression(**p), std="native")
 
 
+class _PLS:
+    """Module-level adapter so a trained member survives checkpoint export."""
+    def __init__(self, n):
+        from sklearn.cross_decomposition import PLSRegression
+        self.m = PLSRegression(n_components=n, scale=False)
+
+    def fit(self, X, y):
+        self.m.fit(X, np.asarray(y, float).reshape(-1, 1))
+        return self
+
+    def predict(self, X, return_std=False):
+        return self.m.predict(X).ravel()
+
+
 def _pls(p):
-    from sklearn.cross_decomposition import PLSRegression
-    n = int(p.get("n_components", 4))
-
-    class _PLS:
-        def __init__(self):
-            self.m = PLSRegression(n_components=n, scale=False)
-
-        def fit(self, X, y):
-            self.m.fit(X, np.asarray(y, float).reshape(-1, 1))
-            return self
-
-        def predict(self, X, return_std=False):
-            mu = self.m.predict(X).ravel()
-            return (mu, np.zeros(len(mu))) if return_std else mu
-    return _PLS()
+    return _PLS(int(p.get("n_components", 4)))
 
 
 # BayesianRidge and ARD are the two penalised linear models that return a genuine
@@ -373,37 +406,6 @@ register(ModelSpec("pls", _pls, rep="ecfp4_desc200",
 # ------------------------------------------------------------------ nearest neighbours
 
 
-class KNNTanimotoStd:
-    """Similarity-weighted k-NN on a count-Tanimoto similarity, with a weighted-spread sd.
-
-    Same estimator as `tnk1.baselines.models.KNNTanimoto` (kept registered so the sweep
-    includes the published baseline), but exposed through the registry so it can be tuned
-    over k on the same inner folds as everything else rather than in its own loop.
-    """
-
-    def __init__(self, k=5, power=1.0):
-        self.k, self.power = int(k), float(power)
-
-    def fit(self, X, y):
-        self.X = np.asarray(X, float)
-        self.y = np.asarray(y, float)
-        return self
-
-    def predict(self, X, return_std=False):
-        from ..baselines.models import tanimoto_sim
-        S = tanimoto_sim(np.asarray(X, float), self.X)
-        k = min(self.k, S.shape[1])
-        idx = np.argpartition(-S, k - 1, axis=1)[:, :k]
-        s = np.take_along_axis(S, idx, 1) ** self.power
-        yy = self.y[idx]
-        w = np.maximum(s.sum(1), 1e-9)
-        mu = (s * yy).sum(1) / w
-        if not return_std:
-            return mu
-        var = (s * (yy - mu[:, None]) ** 2).sum(1) / w
-        return mu, np.sqrt(np.maximum(var, 1e-12))
-
-
 register(ModelSpec("knn_tanimoto", lambda p: KNNTanimotoStd(**p), rep="ecfp4_count",
                    grid={"k": [1, 3, 5, 7, 11], "power": [1.0, 3.0]},
                    gives_std=True, family="neighbour", cost=0.2, needs=("sklearn",),
@@ -420,37 +422,60 @@ def _tanimoto_gram(A, B):
 
 
 class _PrecomputedKernel:
-    """SVR / kernel-ridge on a precomputed Tanimoto gram matrix.
+    """SVR/KRR on explicit molecular kernels with an optional training-mean prior.
 
-    The Tanimoto (MinMax) kernel is positive definite on count vectors, so it is a valid
-    kernel for an SVM and for kernel ridge -- not merely a similarity heuristic. Using it
-    puts the chemistry in the kernel rather than asking an RBF to rediscover substructure
-    overlap from 2048 sparse counts, which is the standard argument for Tanimoto kernels in
-    QSAR and the reason the Tanimoto GP already outperforms the deep ensemble here.
+    Dot-product Tanimoto and MinMax differ on counts. KRR needs an explicit
+    target offset: without it, dissimilar molecules shrink toward pActivity=0.
     """
 
-    def __init__(self, est):
-        self.est = est
+    def __init__(self, est, kernel='tanimoto', center_y=False, batch_size=2048):
+        if kernel not in ('tanimoto', 'minmax'):
+            raise ValueError(f'Unknown molecular kernel: {kernel}')
+        self.est, self.kernel, self.center_y = est, kernel, center_y
+        self.batch_size = int(batch_size)
+        if self.batch_size < 1:
+            raise ValueError('batch_size must be positive')
+
+    def _gram(self, X, Y):
+        if getattr(self, 'kernel', 'tanimoto') == 'minmax':
+            from .gp import MinMaxKernel
+            return MinMaxKernel()(X, Y)
+        return _tanimoto_gram(X, Y)
 
     def fit(self, X, y):
-        self.X_ = np.asarray(X, float)
-        self.est.fit(_tanimoto_gram(self.X_, self.X_), np.asarray(y, float))
+        self.X_ = np.array(X, dtype=float, copy=True)
+        y = np.asarray(y, float)
+        if self.X_.ndim != 2 or y.shape != (len(self.X_),) or not len(y):
+            raise ValueError('Kernel regression requires aligned nonempty X/y')
+        if not np.isfinite(self.X_).all() or (self.X_ < 0).any() or not np.isfinite(y).all():
+            raise ValueError('Molecular kernels require finite nonnegative fingerprints and finite labels')
+        self.offset_ = float(y.mean()) if self.center_y else 0.0
+        self.est.fit(self._gram(self.X_, self.X_), y - self.offset_)
         return self
 
     def predict(self, X, return_std=False):
-        mu = self.est.predict(_tanimoto_gram(np.asarray(X, float), self.X_))
-        return (mu, np.zeros(len(mu))) if return_std else mu
+        X = np.asarray(X, float)
+        if X.ndim != 2 or X.shape[1] != self.X_.shape[1]:
+            raise ValueError('Kernel query representation mismatch')
+        if not np.isfinite(X).all() or (X < 0).any():
+            raise ValueError('Molecular kernels require finite nonnegative fingerprints')
+        if not len(X):
+            return np.empty(0)
+        bs = getattr(self, 'batch_size', 2048)
+        return np.concatenate([self.est.predict(self._gram(X[i:i+bs], self.X_))
+                               for i in range(0, len(X), bs)]) + getattr(self, 'offset_', 0.0)
 
 
 def _svr_tan(p):
     from sklearn.svm import SVR
     return _PrecomputedKernel(SVR(kernel="precomputed", C=p.get("C", 10.0),
-                                  epsilon=p.get("epsilon", 0.1)))
+                                  epsilon=p.get("epsilon", 0.1)), kernel=p.get('kernel', 'tanimoto'))
 
 
 def _krr_tan(p):
     from sklearn.kernel_ridge import KernelRidge
-    return _PrecomputedKernel(KernelRidge(kernel="precomputed", alpha=p.get("alpha", 1.0)))
+    return _PrecomputedKernel(KernelRidge(kernel="precomputed", alpha=p.get("alpha", 1.0)),
+                              kernel=p.get('kernel', 'tanimoto'), center_y=p.get('center_y', True))
 
 
 def _svr_rbf(p):
@@ -499,6 +524,17 @@ register(ModelSpec("krr_tanimoto", _krr_tan, rep="ecfp4_count",
                    cite="kernel ridge with a Tanimoto kernel: closed form, one "
                         "hyperparameter, no C/epsilon interaction",
                    tags=("core",)))
+register(ModelSpec('krr_minmax', lambda p: _krr_tan({**p, 'kernel': 'minmax'}),
+                   rep='ecfp4_count', grid={'alpha': [1e-4, 1e-2, 0.1, 1.0, 10.0]},
+                   family='kernel', cost=0.4, needs=('sklearn',),
+                   cite='MinMax count kernel, Ralaivola et al. 2005; centered kernel ridge',
+                   tags=('core',)))
+register(ModelSpec('svr_minmax', lambda p: _svr_tan({**p, 'kernel': 'minmax'}),
+                   rep='ecfp4_count', grid={'C': [0.1, 1.0, 10.0, 100.0],
+                                           'epsilon': [0.05, 0.1, 0.2]},
+                   family='kernel', cost=0.6, needs=('sklearn',),
+                   cite='MinMax count kernel, Ralaivola et al. 2005; epsilon-SVR',
+                   tags=('core',)))
 
 
 # --------------------------------------------------------------------------- the mean

@@ -47,6 +47,11 @@ class ModelSpec:
 
 REGISTRY: dict[str, ModelSpec] = {}
 
+# Prespecified CPU comparison set; production selection has its own independent config.
+BASELINE_MODELS = ('mean_baseline', 'knn_tanimoto', 'rf_fp', 'rf', 'extratrees_fp',
+                   'extratrees', 'gp_tanimoto', 'krr_tanimoto', 'krr_minmax',
+                   'svr_tanimoto', 'svr_minmax', 'histgb_desc', 'xgb')
+
 
 def register(spec: ModelSpec) -> ModelSpec:
     if spec.name in REGISTRY:
@@ -108,9 +113,8 @@ def families(names=None) -> dict[str, list[str]]:
 def grid_points(grid: dict[str, list]) -> list[dict]:
     """Cartesian product of a hyperparameter grid -> list of param dicts.
 
-    Mirrors `scripts/run_stage2_baselines.py::grid` so the two cannot drift. An empty grid
-    yields a single empty dict, i.e. "fit once with the defaults", rather than no fits at
-    all -- the subtler of the two possible bugs.
+    Shared by baseline evaluation and production selection. An empty grid yields
+    one empty dict, i.e. fit once with the defaults.
     """
     import itertools
     if not grid:

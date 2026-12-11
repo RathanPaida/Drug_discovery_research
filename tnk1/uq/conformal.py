@@ -45,6 +45,14 @@ import warnings
 import numpy as np
 
 from .calibration import conformal_quantile
+from .metrics import _vectors, prediction_vectors
+
+
+def _intervals(lo, hi, *other):
+    values = _vectors(lo, hi, *other)
+    if np.any(values[0] > values[1]):
+        raise ValueError("Lower interval bound exceeds upper bound")
+    return values
 
 
 # ---------------------------------------------------------------------------- coverage
@@ -52,14 +60,15 @@ from .calibration import conformal_quantile
 
 def picp(y, lo, hi) -> float:
     """Prediction-Interval Coverage Probability: the fraction actually covered."""
-    y, lo, hi = map(np.asarray, (y, lo, hi))
+    lo, hi, y = _intervals(lo, hi, y)
     return float(np.mean((y >= lo) & (y <= hi)))
 
 
 def mpiw(lo, hi) -> float:
     """Mean Prediction-Interval Width. Report WITH picp, never alone: an infinitely wide
     interval has perfect coverage, so width is the price and coverage the thing bought."""
-    return float(np.mean(np.asarray(hi) - np.asarray(lo)))
+    lo, hi = _intervals(lo, hi)
+    return float(np.mean(hi - lo))
 
 
 def conditional_coverage(y, lo, hi, by, n_bins=4) -> list[dict]:
@@ -69,7 +78,9 @@ def conditional_coverage(y, lo, hi, by, n_bins=4) -> list[dict]:
     while covering 98% of the easy quartile and 70% of the hard one, and only this table
     shows it. Quantile bins, so each holds a comparable number of molecules.
     """
-    y, lo, hi, by = map(lambda a: np.asarray(a, float), (y, lo, hi, by))
+    lo, hi, y, by = _intervals(lo, hi, y, by)
+    if not isinstance(n_bins, (int, np.integer)) or n_bins < 1:
+        raise ValueError("Expected a positive number of coverage bins")
     qs = np.quantile(by, np.linspace(0, 1, n_bins + 1))
     qs[-1] = np.inf
     out = []
@@ -91,8 +102,8 @@ def crps_gaussian(y, mu, sd) -> float:
     comparisons across 20 models at N=172 almost unreadable.
     """
     from scipy.stats import norm
-    y, mu = np.asarray(y, float), np.asarray(mu, float)
-    sd = np.maximum(np.asarray(sd, float), 1e-9)
+    y, mu, sd = prediction_vectors(y, mu, sd)
+    sd = np.maximum(sd, 1e-9)
     z = (y - mu) / sd
     return float(np.mean(sd * (z * (2 * norm.cdf(z) - 1) + 2 * norm.pdf(z) - 1 / np.sqrt(np.pi))))
 
@@ -100,7 +111,9 @@ def crps_gaussian(y, mu, sd) -> float:
 def interval_score(y, lo, hi, alpha=0.10) -> float:
     """Winkler/interval score: width + 2/alpha * (miss distance). Proper, and it prices
     under-coverage and over-width in the same units (Gneiting & Raftery 2007)."""
-    y, lo, hi = map(lambda a: np.asarray(a, float), (y, lo, hi))
+    lo, hi, y = _intervals(lo, hi, y)
+    if not 0 < alpha < 1:
+        raise ValueError("Invalid interval alpha")
     return float(np.mean((hi - lo)
                          + (2 / alpha) * np.maximum(lo - y, 0)
                          + (2 / alpha) * np.maximum(y - hi, 0)))
@@ -126,13 +139,18 @@ class MondrianConformal:
     def __init__(self, alpha=0.10, n_bins=3, min_per_bin=None):
         self.alpha, self.n_bins = alpha, n_bins
         # The order statistic ceil((n+1)(1-alpha)) must exist inside the bin.
-        self.min_per_bin = min_per_bin or math.ceil(1 / alpha) - 1
+        if not 0 < alpha < 1 or not isinstance(n_bins, (int, np.integer)) or n_bins < 1:
+            raise ValueError("Invalid Mondrian alpha or bin count")
+        if min_per_bin is not None and (not isinstance(min_per_bin, (int, np.integer)) or min_per_bin < 1):
+            raise ValueError("Invalid minimum bin size")
+        self.min_per_bin = max(min_per_bin or 1, math.ceil(1 / alpha) - 1)
         self.edges_ = None
         self.q_ = None
         self.q_global_ = None
 
     def fit(self, y, mu, sigma, difficulty):
-        y, mu, sigma, d = (np.asarray(a, float) for a in (y, mu, sigma, difficulty))
+        y, mu, sigma = prediction_vectors(y, mu, sigma)
+        _, d = _vectors(y, difficulty)
         s = np.abs(y - mu) / np.maximum(sigma, 1e-6)
         n_bins = self.n_bins
         while n_bins > 1 and len(y) / n_bins < self.min_per_bin:
@@ -161,13 +179,16 @@ class MondrianConformal:
         return self
 
     def quantile(self, difficulty):
-        b = np.digitize(np.asarray(difficulty, float), self.edges_)
+        if self.q_ is None:
+            raise RuntimeError("Fit MondrianConformal before requesting a quantile")
+        difficulty, = _vectors(difficulty)
+        b = np.digitize(difficulty, self.edges_)
         return np.array([self.q_.get(int(k), self.q_global_) for k in b])
 
     def interval(self, mu, sigma, difficulty):
         q = self.quantile(difficulty)
-        s = q * np.maximum(np.asarray(sigma, float), 1e-6)
-        mu = np.asarray(mu, float)
+        mu, q, sigma = prediction_vectors(mu, q, sigma)
+        s = q * np.maximum(sigma, 1e-6)
         return mu - s, mu + s
 
     def report(self) -> dict:
@@ -200,6 +221,8 @@ class ConformalizedQuantileRegression:
     """
 
     def __init__(self, alpha=0.10, model_lo=None, model_hi=None, random_state=0):
+        if not 0 < alpha < 1:
+            raise ValueError("Invalid CQR alpha")
         self.alpha = alpha
         self.random_state = random_state
         self._mk_lo, self._mk_hi = model_lo, model_hi
@@ -212,11 +235,16 @@ class ConformalizedQuantileRegression:
                                          random_state=self.random_state)
 
     def fit(self, X_tr, y_tr, X_cal, y_cal):
+        self.q_ = None
+        y_tr, = _vectors(y_tr)
+        y_cal, = _vectors(y_cal)
+        if len(X_tr) != len(y_tr) or len(X_cal) != len(y_cal):
+            raise ValueError("Misaligned CQR observations")
         lo_q, hi_q = self.alpha / 2, 1 - self.alpha / 2
         self.lo_ = (self._mk_lo() if self._mk_lo else self._default(lo_q)).fit(X_tr, y_tr)
         self.hi_ = (self._mk_hi() if self._mk_hi else self._default(hi_q)).fit(X_tr, y_tr)
-        l, h = self.lo_.predict(X_cal), self.hi_.predict(X_cal)
-        E = np.maximum(l - np.asarray(y_cal, float), np.asarray(y_cal, float) - h)
+        l, h, y_cal = _vectors(self.lo_.predict(X_cal), self.hi_.predict(X_cal), y_cal)
+        E = np.maximum(np.minimum(l, h) - y_cal, y_cal - np.maximum(l, h))
         n = len(E)
         k = math.ceil((n + 1) * (1 - self.alpha))
         if k > n:
@@ -231,7 +259,10 @@ class ConformalizedQuantileRegression:
     def interval(self, X):
         if self.q_ is None:
             raise RuntimeError("CQR.fit must be called before interval()")
-        return self.lo_.predict(X) - self.q_, self.hi_.predict(X) + self.q_
+        l, h = _vectors(self.lo_.predict(X), self.hi_.predict(X))
+        midpoint = (l + h) / 2
+        radius = np.maximum(np.abs(h - l) / 2 + self.q_, 0)
+        return midpoint - radius, midpoint + radius
 
     def predict(self, X, return_std=False):
         """Midpoint of the interval, with half-width/1.645 as a sigma-like scale.
@@ -242,7 +273,10 @@ class ConformalizedQuantileRegression:
         """
         lo, hi = self.interval(X)
         mu = (lo + hi) / 2
-        return (mu, (hi - lo) / 2 / 1.645) if return_std else mu
+        if not return_std:
+            return mu
+        from scipy.stats import norm
+        return mu, (hi - lo) / (2 * norm.isf(self.alpha / 2))
 
 
 # -------------------------------------------------------------- jackknife+ / CV+ (CV+)
@@ -271,16 +305,17 @@ def cv_plus_intervals(fit_predict, X, y, n_folds=10, alpha=0.10, groups=None, se
     """
     from sklearn.model_selection import GroupKFold, KFold
     X = np.asarray(X)
-    y = np.asarray(y, float)
+    y, = _vectors(y)
+    if len(X) != len(y) or not 0 < alpha < 1 or not isinstance(n_folds, (int, np.integer)) or n_folds < 2:
+        raise ValueError("Invalid CV+ inputs")
     n = len(y)
     n_folds = max(2, min(n_folds, n if groups is None else len(np.unique(groups))))
     splitter = (GroupKFold(n_splits=n_folds).split(X, y, groups) if groups is not None
                 else KFold(n_splits=n_folds, shuffle=True, random_state=seed).split(X))
     resid = np.full(n, np.nan)
-    mu_te = []                     # one row per fold model, over the test points
     folds = list(splitter)
     for tr, va in folds:
-        pred_va = np.asarray(fit_predict(X[tr], y[tr], X[va]), float)
+        pred_va, _ = _vectors(fit_predict(X[tr], y[tr], X[va]), y[va])
         resid[va] = np.abs(y[va] - pred_va)
     return resid, folds
 
@@ -295,16 +330,17 @@ def cv_plus_from_parts(mu_test_per_fold, resid_per_fold, alpha=0.10):
     intervals without refitting anything.
     """
     M = np.asarray(mu_test_per_fold, float)          # (K, n_test)
+    resid_per_fold = list(resid_per_fold)
+    if (not 0 < alpha < 0.5 or M.ndim != 2 or not M.size or not np.isfinite(M).all()
+            or len(M) != len(resid_per_fold) or len(M) < 2):
+        raise ValueError("Invalid CV+ predictions or fold count")
     lows, highs = [], []
     for k, r in enumerate(resid_per_fold):
-        r = np.asarray(r, float)
-        r = r[np.isfinite(r)]
-        if not len(r):
-            continue
+        r, = _vectors(r)
+        if (r < 0).any():
+            raise ValueError("CV+ requires absolute residuals")
         lows.append(M[k][None, :] - r[:, None])      # (n_k, n_test)
         highs.append(M[k][None, :] + r[:, None])
-    if not lows:
-        raise ValueError("no finite residuals: cannot form CV+ intervals")
     L = np.vstack(lows)
     H = np.vstack(highs)
     n = L.shape[0]

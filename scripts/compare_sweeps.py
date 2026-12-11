@@ -14,20 +14,10 @@ Reads only; writes nothing unless `--json` is given. Missing inputs are reported
 missing rather than skipped silently -- an absent sweep and a failed sweep look identical
 in a results directory, and only one of them means "re-run it".
 
-ON READING THE RL TABLE. Mean reward is NOT the figure of merit, and the v3 run is the
-reason: its agent reached 7.3x the prior's mean reward while every one of its 89 candidate
-molecules was rejected by the cross-architecture audit gate on a systematic 1.8-log
-optimism gap. A generator that drives a weak critic's score up has learned the critic, not
-the chemistry. The columns that matter are therefore reported together:
-
-    score_mean      what the agent optimised       (can be gamed)
-    validity        fraction parseable             (collapses without a prior anchor)
-    uniqueness      fraction distinct in-batch     (mode collapse shows here first)
-    n_scaffolds     distinct Murcko scaffolds      (diversity, the GFlowNet claim)
-    audit_pass      fraction within audit_tol      <- the one that cannot be gamed
-
-`audit_pass` is only present once Stage 8 has run against that agent's pool. Where it is
-absent the table says so, and the run must not be ranked on reward alone.
+Use score_mean_eval and prior_baseline to compare fixed-reward samples. Training
+scores include the changing uncertainty penalty and scaffold filter. Read diversity
+and audit results alongside the rewards. Missing cycle counts mean that no matching
+completed funnel was available.
 """
 from __future__ import annotations
 
@@ -93,6 +83,10 @@ def stack_summary(runs: Path) -> dict | None:
            "best_stack_risk": d.get("best_stack_risk"),
            "stack_helps": d.get("stack_beats_best_single"),
            "n_models": j.get("n_models"), "n_rows": j.get("n_rows")}
+    if 'nested_report' in j:
+        out.update(nested_rmse=j['nested_report'].get('rmse'),
+                   nested_spearman=j['nested_report'].get('spearman'),
+                   risk_interpretation='cv_risk selects internally; nested metrics evaluate the full procedure')
     u = j.get("uncertainty") or {}
     if u:
         r = u.get("report_moment_matched") or {}
@@ -108,14 +102,22 @@ def stack_summary(runs: Path) -> dict | None:
 
 def rl_table(runs: Path, tail: int = 20) -> pd.DataFrame | None:
     rows = []
-    dirs = [d for d in sorted(runs.glob("rl_*")) if d.is_dir()]
-    if (runs / "rl_min").is_dir() and (runs / "rl_min") not in dirs:
-        dirs.append(runs / "rl_min")
-    for d in sorted(set(dirs)):
+    if tail < 1:
+        raise ValueError("RL tail length must be positive")
+    status_path = runs / "campaign_status.json"
+    campaign = json.loads(status_path.read_text()) if status_path.is_file() else {}
+    dirs = {h.parent for pattern in ("rl_*/history.csv", "*/rl_*/history.csv")
+            for h in runs.glob(pattern)}
+    for d in sorted(dirs):
         h = d / "history.csv"
         if not h.exists():
             continue
-        H = pd.read_csv(h)
+        try:
+            H = pd.read_csv(h)
+        except pd.errors.EmptyDataError:
+            continue
+        if H.empty:
+            continue
         meta = {}
         if (d / "meta.json").exists():
             try:
@@ -129,45 +131,51 @@ def rl_table(runs: Path, tail: int = 20) -> pd.DataFrame | None:
             except Exception:
                 pass
         t = H.tail(tail)
-        r = {"run": d.name,
-             "algo": meta.get("algo", "dap" if d.name == "rl_min" else d.name.replace("rl_", "")),
+        status = meta.get("status", "legacy")
+        if status in {"initializing", "training", "failed"}:
+            # A previous run's history may still be present until training finishes.
+            rows.append({"run": d.relative_to(runs).as_posix(), "algo": meta.get("algo"),
+                         "status": status, "error": meta.get("error")})
+            continue
+        algo = meta.get("algo", "dap" if d.name == "rl_min" else d.name.removeprefix("rl_"))
+        if campaign and status == "complete" and campaign.get("rl_" + algo, {}).get("exit") != 0:
+            status = "incomplete"
+        complete = (status == "complete" and not meta.get("aborted")
+                    and not meta.get("rejection_reason")
+                    and not ((meta.get("agent_evaluation") or {}).get("degeneracy") or {}).get("degenerate")
+                    and not (meta.get("degeneracy") or {}).get("degenerate"))
+        evaluation = (meta.get("agent_evaluation") or {}) if complete else {}
+        baseline = meta.get("prior_baseline", base.get("score_mean"))
+        score = evaluation.get("score_mean")
+        comparable = score is not None and baseline is not None
+        r = {"run": d.relative_to(runs).as_posix(), "status": status,
+             "algo": algo, "critic": meta.get("critic"),
+             "rejection_reason": meta.get("rejection_reason"),
+             "validity_eval": evaluation.get("validity"),
+             "uniqueness_eval": evaluation.get("uniqueness"),
              "steps": int(H.step.max()) if "step" in H else len(H),
              "score_mean_last": float(t.score_mean.mean()) if "score_mean" in t else np.nan,
              "score_max": float(H.score_max.max()) if "score_max" in H else np.nan,
-             "prior_baseline": base.get("score_mean"),
+             "prior_baseline": baseline,
+             "score_mean_eval": score,
+             "reward_delta": score - baseline if comparable else None,
+             "reward_vs_prior": score / baseline if comparable and baseline > 0 else None,
              "validity_last": float(t.validity.mean()) if "validity" in t else np.nan,
              "uniqueness_last": float(t.uniqueness.mean()) if "uniqueness" in t else np.nan,
              "n_scaffolds_last": float(t.n_scaffolds.mean()) if "n_scaffolds" in t else np.nan,
              "verdict": meta.get("verdict"),
              "minutes": float(H.elapsed_s.max() / 60) if "elapsed_s" in H else np.nan}
-        if base.get("score_mean"):
-            r["reward_vs_prior"] = r["score_mean_last"] / base["score_mean"]
-        # The audit pass rate, if Stage 8 has been run against THIS agent's pool.
-        #
-        # This loop used to walk sorted(cycle_*) and `break` on the first directory that
-        # held a candidates CSV -- which sorts to cycle_02, a header-only file from the v3
-        # run -- and assign its row count to whatever RL run was being described. Every
-        # objective therefore reported `cycle_candidates = 0` on 2026-11-29 while
-        # cycle_11 and cycle_12 held 1500 candidates each, and the table's own instruction
-        # to "rank these runs by cycle_candidates" ranked them all equal at zero.
-        #
-        # A cycle directory now records the agent it sampled (funnel.json, written by
-        # run_stage8_cycle.py), so the match is by identity instead of by sort order. No
-        # funnel.json means no number: an unmeasured funnel must not look like an empty one.
-        r.update(_cycle_for_agent(runs, d))
+        cycle_ok = not campaign or campaign.get("candidates_" + algo, {}).get("exit") == 0
+        if complete and cycle_ok and meta.get("agent_sha256"):
+            r.update(_cycle_for_agent(d.parent, d, meta["agent_sha256"]))
         rows.append(r)
     return pd.DataFrame(rows) if rows else None
 
 
-def _cycle_for_agent(runs: Path, run_dir: Path) -> dict:
-    """Stage-8 funnel figures for the cycle that sampled `run_dir`'s agent, if any.
-
-    Matched on the agent path recorded in `runs/cycle_*/funnel.json`. Cycles run before
-    that file existed (cycle_02 .. cycle_17) can be backfilled by hand from the job logs;
-    where they have not been, the columns stay absent rather than wrong.
-    """
+def _cycle_for_agent(runs: Path, run_dir: Path, digest: str) -> dict:
+    """Read only a completed funnel from this exact agent in the same run."""
     out: dict = {}
-    for cyc in sorted(runs.glob("cycle_*")):
+    for cyc in sorted(runs.glob("cycle_*"), reverse=True):
         f = cyc / "funnel.json"
         if not f.is_file():
             continue
@@ -176,16 +184,26 @@ def _cycle_for_agent(runs: Path, run_dir: Path) -> dict:
         except (OSError, ValueError):
             continue
         agent = str(F.get("agent", ""))
-        if not agent or Path(agent).parent.name != run_dir.name:
+        if (not agent or Path(agent.replace("\\", "/")).parent.name != run_dir.name
+                or F.get("agent_sha256") != digest or F.get("final") is None):
             continue
         out["cycle"] = cyc.name
-        if F.get("final") is not None:
-            out["cycle_candidates"] = F["final"]
+        out["cycle_candidates"] = F["final"]
+        out["novel_vs_measured"] = F.get("novel_vs_measured")
+        out["skip_retro"] = F.get("skip_retro")
+        out["stopped_at"] = F.get("stopped_at")
+        out["absolute_selectivity_passed"] = F.get("selectivity_qualified")
+        out["after_profile"] = F.get("hard_gate")
+        out["after_activity_and_selectivity"] = (F.get("absolute_screen") or {}).get("both_passed")
+        out["pareto_in_domain"] = F.get("pareto_in_domain")
         if F.get("audit_pass_rate") is not None:
             out["audit_pass"] = F["audit_pass_rate"]
         a = F.get("audit") or {}
-        if a.get("frac_ensemble_above_gp") is not None:
-            out["ens_above_gp"] = a["frac_ensemble_above_gp"]
+        above = a.get("frac_critic_above_gp", a.get("frac_ensemble_above_gp"))
+        if above is not None:
+            out["critic_above_gp"] = above
+            if F.get("critic", "ensemble") == "ensemble":
+                out["ens_above_gp"] = above
         if a.get("signed_gap_median") is not None:
             out["gap_med"] = a["signed_gap_median"]
         if a.get("reward_gap_pearson") is not None:
@@ -235,7 +253,7 @@ def main(argv=None) -> int:
     R = reps_table(runs)
     if R is None:
         _print_missing("representation sweep", [runs / "stage2b_rep_*.json"])
-        print("   produce it:  sbatch --array=0-5%4 hpc/submit_array.sh zoorep")
+        print("   produce it:  bash hpc/run_sweeps.sh reps")
     else:
         print(R.round(3).to_string(index=False))
         out["representations"] = json.loads(R.to_json(orient="records"))
@@ -266,22 +284,13 @@ def main(argv=None) -> int:
     L = rl_table(runs, a.tail)
     if L is None:
         _print_missing("RL histories", [runs / "rl_*/history.csv"])
-        print("   produce them:  sbatch --array=0-5%2 hpc/submit_array.sh rlalgo")
+        print("   produce them:  bash hpc/run_sweeps.sh rl")
     else:
         print(L.round(3).to_string(index=False))
         out["rl"] = json.loads(L.to_json(orient="records"))
-        print("\n   WARNING a high `score_mean` alone means the agent learned the CRITIC, "
-              "not the\n   chemistry. The v3 DAP run reached 7.3x the prior's reward and "
-              "produced ZERO\n   candidates: all 89 were rejected on a 1.8-log "
-              "ensemble-vs-GP optimism gap.\n   Rank these runs by `cycle_candidates` once "
-              "Stage 8 has run against each agent.")
-        print("   `ens_above_gp` is the fraction of audited molecules on which the deep "
-              "ensemble reads\n   HIGHER than the independent GP, `gap_med` the median "
-              "signed gap in log units, and\n   `R_vs_gap` the correlation between reward "
-              "and |gap|. The objectives that learned on\n   2026-11-29 sat at 0.99 / "
-              "+0.8 / +0.3..+0.6; the ones that did not were ~0.5 / 0.0 / ~0.\n   A blank "
-              "column means Stage 8 has not run against that agent since funnel.json "
-              "existed.")
+        print("   Compare score_mean_eval with prior_baseline. Training rewards vary with the schedule.")
+        print("   Check diversity, audit results and candidate counts before selecting an agent.")
+        print("   Missing cycle figures mean no matching completed funnel was found.")
 
     if a.json:
         p = runs / "sweep_comparison.json"

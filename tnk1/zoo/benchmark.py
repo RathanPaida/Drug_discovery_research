@@ -1,38 +1,7 @@
-"""Leakage-safe nested cross-validation over (model x representation) pairs.
+"""Nested evaluation on development scaffolds, with fold-local tuning and scaling.
 
-This generalises `scripts/compare_critic.py`, which does the right thing for three
-hardcoded baselines: fits on each outer fold's training keys, predicts that fold's test
-rows, and compares against the deep ensemble's own out-of-fold predictions on exactly the
-same compounds. The three things it does that matter, and that this module preserves:
-
-  1. **Splits come from the frozen `splits_<version>.json`,** which is keyed by
-     `inchikey_block1` and grouped by Bemis-Murcko scaffold. Compounds, not rows, are
-     split, so the same molecule measured under IC50 and Ki cannot straddle the boundary,
-     and a scaffold cannot appear on both sides.
-  2. **Scalers are fitted on the training fold only.** Fitting a `DescriptorScaler` on all
-     rows leaks the test fold's location and spread into every fit. At N=172 that is worth
-     a visible chunk of apparent skill.
-  3. **Hyperparameters are chosen on INNER folds.** Choosing them on the outer test fold
-     is the classic optimistic-bias error, and with ~20 models in a sweep it is also a
-     multiple-comparison problem: the best of 20 models selected on the test fold beats
-     its own honest estimate by roughly the spread of the 20.
-
-WHAT THIS MODULE ADDS
-
-  - An out-of-fold prediction MATRIX, `(n_rows, n_models)`, assembled from the outer folds.
-    That matrix is the input a stacker needs (`tnk1.ensembles.stacking`), and building it
-    here -- rather than inside the stacker -- is what keeps the stack honest: the
-    meta-learner only ever sees predictions made by models that did not see the row.
-  - Per-row predictions, so models can be compared by paired per-row absolute error. With
-    5 outer folds a Wilcoxon signed-rank test over fold means cannot return p < 0.0625 at
-    all; the per-row test is the one with power (`compare_critic.py` says so too).
-  - Optional predictive sigma per row, carried through so uncertainty quality can be
-    scored with the same folds (`tnk1.uq.metrics`), not a separate split.
-
-STILL THE CALLER'S JOB: deciding what counts as a win. `n=172` with 5 folds means a
-Spearman standard error around 0.1, so differences below ~0.15 are noise. Report the
-paired per-row test and the fold-level spread, and do not rank 20 models by a third
-decimal place.
+OOF predictions support paired diagnostics. To evaluate a learned stack, refit its
+base models inside each outer training fold as in zoo.selection.nested_evaluate.
 """
 from __future__ import annotations
 
@@ -92,11 +61,13 @@ def scaled_matrix(X: np.ndarray, train_idx: np.ndarray, dense=None, scaler="robu
     if dense is None:
         return X
     Xo = X.astype(np.float64, copy=True)
-    cols = np.asarray(dense)
-    if cols.dtype != bool:                      # accept a slice for backwards compatibility
+    cols = dense if isinstance(dense, slice) else np.asarray(dense)
+    if isinstance(cols, slice) or cols.dtype != bool:
         idx = np.zeros(X.shape[1], dtype=bool)
         idx[cols] = True
         cols = idx
+    if cols.shape != (X.shape[1],) or scaler not in ("robust", "cdf"):
+        raise ValueError("Invalid descriptor mask or scaler")
     if not cols.any():
         return X
     if scaler == "cdf":
@@ -112,7 +83,7 @@ def scaled_matrix(X: np.ndarray, train_idx: np.ndarray, dense=None, scaler="robu
 # ------------------------------------------------------------------------ the inner CV
 
 
-def select_params(spec, X, y, inner, dense, seed=0, metric="rmse"):
+def select_params(spec, X, y, inner, dense, seed=0, metric="rmse", scaler="robust"):
     """Pick hyperparameters by mean inner-fold score. Returns (params, score, n_fits).
 
     A model whose grid is empty costs no fits at all, which is why `grid_points({})`
@@ -122,23 +93,28 @@ def select_params(spec, X, y, inner, dense, seed=0, metric="rmse"):
     if len(pts) == 1:
         return pts[0], float("nan"), 0
     best, best_s, n_fits = pts[0], float("inf"), 0
+    prepared = [(tr, va, scaled_matrix(X, tr, dense, scaler))
+                for tr, va in inner if len(tr) >= 5 and len(va)]
     for p in pts:
         scores = []
-        for tr, va in inner:
-            if len(tr) < 5 or not len(va):
-                continue
-            Xs = scaled_matrix(X, tr, dense)
+        for tr, va, Xs in prepared:
             try:
+                n_fits += 1
                 m = build(spec.name, {**p, **_seed_kw(spec, seed)}).fit(Xs[tr], y[tr])
                 pred = np.asarray(_point(m, Xs[va]), dtype=float)
-            except Exception as e:                     # a bad corner of the grid, not a bug
+                if pred.shape != (len(va),) or not np.isfinite(pred).all():
+                    raise ValueError("Invalid inner predictions")
+                scores.append(_score(y[va], pred, metric))
+            except Exception as e:
                 warnings.warn(f"{spec.name} {p}: inner fit failed ({e})", RuntimeWarning)
-                continue
-            n_fits += 1
-            scores.append(_score(y[va], pred, metric))
-        s = float(np.mean(scores)) if scores else float("inf")
-        if s < best_s:
+                break
+        if not scores or len(scores) != len(prepared):
+            continue
+        s = float(np.mean(scores))
+        if np.isfinite(s) and s < best_s:
             best, best_s = p, s
+    if not np.isfinite(best_s):
+        raise ValueError(f'{spec.name}: no valid inner-fold scores; cannot select hyperparameters')
     return best, best_s, n_fits
 
 
@@ -178,9 +154,37 @@ def _score(y, p, metric):
 # ------------------------------------------------------------------------- the outer CV
 
 
+def validate_folds(folds, n, groups=None, require_complete=False):
+    """Check row boundaries before any estimator sees the data."""
+    seen, ids = set(), set()
+    groups = None if groups is None else np.asarray(groups)
+    def check_pair(tr, te, allowed):
+        for arr in (tr, te):
+            arr = np.asarray(arr)
+            if (arr.ndim != 1 or (arr.size and arr.dtype.kind not in "iu")
+                    or len(set(arr)) != len(arr) or not set(arr) <= allowed):
+                raise ValueError("Invalid, repeated or out-of-split row index")
+        if set(tr) & set(te):
+            raise ValueError("Training and evaluation rows overlap")
+        if groups is not None and set(groups[tr]) & set(groups[te]):
+            raise ValueError("Scaffold leakage in evaluation split")
+
+    rows = set(range(n))
+    for f in folds:
+        check_pair(f.train, f.test, rows)
+        if f.fold in ids or seen.intersection(f.test):
+            raise ValueError("Overlapping outer test folds or duplicate fold id")
+        ids.add(f.fold)
+        seen.update(f.test)
+        for tr, va in f.inner:
+            check_pair(tr, va, set(f.train))
+    if require_complete and (not n or seen != rows):
+        raise ValueError("Outer folds must cover every development row exactly once")
+
+
 def run_model(name: str, X: np.ndarray, y: np.ndarray, folds: list[FoldSpec],
               dense: slice | None = None, seed: int = 42, tune: bool = True,
-              inner_metric: str = "rmse"):
+              inner_metric: str = "rmse", scaler: str = "robust"):
     """Evaluate one model over every outer fold.
 
     Returns `(rows, oof)`:
@@ -191,7 +195,11 @@ def run_model(name: str, X: np.ndarray, y: np.ndarray, folds: list[FoldSpec],
     """
     from ..uq.metrics import full_report
     spec = REGISTRY[name]
+    y = np.asarray(y, float)
     n = len(y)
+    if len(X) != n or y.shape != (n,) or not np.isfinite(y).all():
+        raise ValueError("Expected aligned features and finite, one-dimensional targets")
+    validate_folds(folds, n)
     oof = {"mu": np.full(n, np.nan), "sigma": np.full(n, np.nan),
            "fold": np.full(n, -1, dtype=int), "filled": np.zeros(n, dtype=bool)}
     rows = []
@@ -201,12 +209,18 @@ def run_model(name: str, X: np.ndarray, y: np.ndarray, folds: list[FoldSpec],
                          "status": "skipped: too few rows"})
             continue
         t0 = time.time()
-        params, inner_s, n_fits = ((select_params(spec, X, y, f.inner, dense, seed, inner_metric))
-                                   if (tune and f.inner) else (grid_points(spec.grid)[0],
-                                                               float("nan"), 0))
-        Xs = scaled_matrix(X, f.train, dense)
+        if tune and f.inner:
+            params, inner_s, n_fits = select_params(
+                spec, X, y, f.inner, dense, seed, inner_metric, scaler)
+        else:
+            params, inner_s, n_fits = {}, float("nan"), 0
+        Xs = scaled_matrix(X, f.train, dense, scaler)
         m = build(name, {**params, **_seed_kw(spec, seed)}).fit(Xs[f.train], y[f.train])
         mu, sd = _with_std(m, Xs[f.test])
+        if mu.shape != (len(f.test),) or not np.isfinite(mu).all():
+            raise ValueError("Invalid outer predictions")
+        if sd is not None and (sd.shape != mu.shape or not np.isfinite(sd).all() or (sd < 0).any()):
+            raise ValueError("Invalid predictive uncertainty")
         oof["mu"][f.test] = mu
         oof["fold"][f.test] = f.fold
         oof["filled"][f.test] = True
@@ -214,12 +228,12 @@ def run_model(name: str, X: np.ndarray, y: np.ndarray, folds: list[FoldSpec],
             oof["sigma"][f.test] = sd
         rep = full_report(y[f.test], mu, sd) if sd is not None else full_report(y[f.test], mu)
         rows.append({"model": name, "fold": f.fold, "n": int(len(f.test)),
-                     "status": "ok", "params": str(params), "inner_score": inner_s,
+                     "status": "ok", "train_n": len(f.train), "params": str(params), "inner_score": inner_s,
                      "inner_fits": n_fits, "seconds": time.time() - t0, **rep})
     return rows, oof
 
 
-def run_sweep(names, X_of, y, folds, seed=42, tune=True, inner_metric="rmse", log=print):
+def run_sweep(names, X_of, y, folds, seed=42, tune=True, inner_metric="rmse", log=print, scaler="robust"):
     """Evaluate many models, each on its own representation.
 
     `X_of(name) -> (X, dense_slice)` is a callable rather than a dict so the caller can
@@ -238,7 +252,7 @@ def run_sweep(names, X_of, y, folds, seed=42, tune=True, inner_metric="rmse", lo
         t0 = time.time()
         try:
             X, dense = X_of(name)
-            r, o = run_model(name, X, y, folds, dense, seed, tune, inner_metric)
+            r, o = run_model(name, X, y, folds, dense, seed, tune, inner_metric, scaler)
             rows.extend(r)
             oofs[name] = o
             ok = [x for x in r if x.get("status") == "ok"]

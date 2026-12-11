@@ -1,0 +1,16 @@
+{
+  "status": "passed",
+  "purpose": "interface smoke test, NOT performance evidence",
+  "dataset_sha256": "76ab324c18254853a8302829ea2b5fc0b1f58024ca02b92e590a452bb22caa52",
+  "backend": "zoo",
+  "rows_scored": 12,
+  "nested_rows_checked": 0,
+  "panel": [
+    "Q13470",
+    "Q07912"
+  ],
+  "sampled_offtarget_rows": 120,
+  "ad_dimensions": 2048,
+  "calibration_q": 1.6041329855778566,
+  "all_outputs_finite": true
+}
