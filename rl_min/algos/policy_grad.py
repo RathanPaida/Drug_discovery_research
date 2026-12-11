@@ -37,10 +37,8 @@ the end of the sequence. There is no intermediate reward to bootstrap from, so t
 is estimating a single scalar per molecule -- which is what the batch mean already
 estimates, for free. GRPO and RLOO are the methods that recognise this.
 
-THE KL ANCHOR IS NOT OPTIONAL IN THIS PROJECT. The prior encodes 788k kinase-like
-molecules' worth of syntactic and structural plausibility. Policy gradient without an
-anchor degrades validity within tens of steps. `kl_coef` applies a penalty on
-`logP_prior - logP_agent`, which is the same role DAP's prior term plays implicitly.
+The KL regularizer compares all legal next-token probabilities at sampled prefixes.
+The movement from the previous policy is reported separately as approx_kl.
 """
 from __future__ import annotations
 
@@ -66,6 +64,22 @@ def _advantages(score, mode):
     raise ValueError(f"unknown advantage mode {mode!r}")
 
 
+def _token_kl(policy, reference):
+    """Conditional KL(agent || prior) at each sampled prefix, excluding PAD and BOS."""
+    return (policy.exp() * (policy - reference)).sum(-1).clamp_min(0.0)
+
+
+def _reduce_tokens(values, mask, algo, max_len):
+    totals = (values * mask).sum(1)
+    if algo == "grpo":
+        return (totals / mask.sum(1).clamp_min(1)).mean()
+    if algo == "drgrpo":
+        return totals.mean() / max_len
+    if algo == "ppo":
+        return totals.sum() / mask.sum().clamp_min(1)
+    return totals.mean()  # RLOO uses the whole sequence.
+
+
 def train_policy_gradient(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1,
                           logger=None, algo="grpo"):
     """PPO / GRPO / RLOO. Same contract as `train_dap`: -> (history, replay).
@@ -77,24 +91,25 @@ def train_policy_gradient(prior, agent, vocab, scorer, cfg, device="cpu", log_ev
         kl_coef        weight on the KL-to-prior penalty   (default 0.02)
         kl_target      if set, adapt kl_coef toward it     (default None)
     """
-    from ..dap import ReplayMemory, ScaffoldFilter
+    from ..dap import ReplayMemory, ScaffoldFilter, prepare_policy, score_rollout
 
     defaults = {"ppo": ("mean", 4), "grpo": ("grpo", 1), "drgrpo": ("mean", 1),
                 "rloo": ("rloo", 1)}
-    adv_mode, def_epochs = defaults.get(algo, ("grpo", 1))
+    adv_mode, def_epochs = defaults[algo]
     adv_mode = getattr(cfg, "pg_advantage", None) or adv_mode
     clip = float(getattr(cfg, "pg_clip", 0.2))
     epochs = int(getattr(cfg, "pg_epochs", def_epochs))
     kl_coef = float(getattr(cfg, "kl_coef", 0.02))
     kl_target = getattr(cfg, "kl_target", None)
     use_clip = algo in ("ppo", "grpo", "drgrpo")
+    if not use_clip:
+        epochs = 1  # RLOO uses the current policy once, without importance correction.
+    if (epochs < 1 or not 0 < clip < 1 or not np.isfinite(kl_coef) or kl_coef < 0
+            or (kl_target is not None and (not np.isfinite(kl_target) or kl_target <= 0 or kl_coef <= 0))
+            or (adv_mode != "none" and cfg.batch_size < 2)):
+        raise ValueError("Invalid policy gradient settings")
 
-    rng = np.random.RandomState(cfg.seed)
-    torch.manual_seed(cfg.seed)
-    prior.to(device).eval()
-    for p in prior.parameters():
-        p.requires_grad_(False)
-    agent.to(device).train()
+    prepare_policy(prior, agent, vocab, cfg, device)
 
     opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr)
     dfilter = ScaffoldFilter(cfg.df_bucket, cfg.df_min_score)
@@ -104,48 +119,24 @@ def train_policy_gradient(prior, agent, vocab, scorer, cfg, device="cpu", log_ev
 
     for step in range(1, cfg.steps + 1):
         seqs, _ = agent.sample_with(vocab, cfg.batch_size, cfg.max_len, device, cfg.temperature)
-        smis = [vocab.decode(r) for r in seqs]
-        res = scorer(smis)
-        score = np.asarray(res["score"], dtype=float)
-        valid = np.asarray(res.get("valid", [bool(s) for s in smis]), dtype=bool)
-        scaffolds = res.get("scaffold", [None] * len(smis))
-        score = dfilter(scaffolds, score)
+        smis, score, valid, scaffolds, keys = score_rollout(
+            seqs, vocab, scorer, dfilter)
 
         adv = _advantages(score, adv_mode)
         A = torch.as_tensor(adv, dtype=torch.float32, device=device)
 
-        # The sampling policy's log-probabilities, frozen. PPO's ratio is defined against
-        # these, so they must be captured BEFORE the first inner epoch -- recomputing them
-        # each epoch would make every ratio exactly 1 and silently disable the clipping.
-        #
-        # PER TOKEN, not per sequence. `SmilesRNN.nll` sums over tokens, which is correct
-        # for DAP's augmented likelihood but wrong for every quantity below, because both
-        # the PPO ratio and the k3 KL estimator EXPONENTIATE a difference of
-        # log-probabilities. On the per-token scale that difference is a few hundredths of
-        # a nat; on the sequence scale it is tens of nats. The v3 campaign ran the whole
-        # policy-gradient family on sequence sums and the arithmetic duly collapsed:
-        #
-        #     median ratio_mean  24.7 (drgrpo), 9.6 (ppo)      -- PPO expects ~1.0
-        #     median kl          42.6 (drgrpo), 66.9 (rloo)    -- expects ~0.01
-        #     max kl             2.6e11 (rloo)                 -- exp(26 nats)
-        #     kl_coef * kl       85-100% of the loss on every step with |loss| > 100
-        #
-        # so the clip band [1-clip, 1+clip] was saturated on essentially every step and
-        # the objective being descended was the overflow, not the reward. drgrpo, rloo and
-        # grpo all finished at or below their prior baseline.
+        # Freeze behavior log probabilities before reusing this batch for PPO.
         agent.train()
         with torch.no_grad():
-            tok_old, mask = agent.token_logp(seqs)
-            tok_prior, _ = prior.token_logp(seqs)
+            tok_old, mask = agent.token_logp(seqs, cfg.temperature)
+            tok_prior, _, ref_lp = prior.token_distribution(seqs, cfg.temperature)
         n_tok = mask.sum(1).clamp_min(1.0)                  # real tokens per sequence
         n_tok_total = mask.sum().clamp_min(1.0)
-        logp_old = tok_old.sum(1)                            # == -agent.nll(seqs)
         prior_logp = tok_prior.sum(1)                        # == -prior.nll(seqs)
 
         last = {}
-        for ep in range(max(1, epochs)):
-            tok_lp, _ = agent.token_logp(seqs)
-            logp = tok_lp.sum(1)
+        for ep in range(epochs):
+            tok_lp, _, policy_lp = agent.token_distribution(seqs, cfg.temperature)
             if use_clip:
                 # Per-token ratio, clipped per token. The sequence advantage is shared by
                 # every token of that sequence -- there is one terminal reward and no
@@ -155,29 +146,18 @@ def train_policy_gradient(prior, agent, vocab, scorer, cfg, device="cpu", log_ev
                 Atok = A.unsqueeze(1)
                 surr = torch.minimum(ratio_tok * Atok,
                                      torch.clamp(ratio_tok, 1 - clip, 1 + clip) * Atok)
-                # SUM over tokens, mean over the batch. Summing keeps the loss on the same
-                # sequence scale as DAP and as the rloo branch below, so the configured
-                # `rl.lr` stays calibrated and the only thing this fix changes is the
-                # scale at which the ratio is formed and clipped. It also happens to be
-                # Dr. GRPO's prescription: no per-response length normalisation.
-                pg_loss = -((surr * mask).sum(1)).mean()
-                ratio_report = ((ratio_tok * mask).sum() / n_tok_total)
+                ratio_report = (ratio_tok * mask).sum() / n_tok_total
             else:
-                # REINFORCE / RLOO: A_i * log P(x_i) on the SEQUENCE log-probability is the
-                # score-function estimator and was never the broken part -- its pg_loss
-                # stayed in [-0.9, 0.9] for all 1000 steps. Left exactly as it was.
                 ratio_report = torch.ones((), device=device)
-                pg_loss = -(A * logp).mean()
-            # KL(agent || prior) as a penalty rather than a constraint, via Schulman's k3
-            # estimator -- non-negative by construction. Per token, then averaged over the
-            # real tokens in the batch, which is the scale the estimator is derived for.
-            d = ((tok_prior - tok_lp) * mask).clamp(-K3_MAX_D, K3_MAX_D)
-            kl = ((torch.exp(d) - 1 - d) * mask).sum() / n_tok_total
-            loss = pg_loss + kl_coef * kl
+                surr = A.unsqueeze(1) * tok_lp
+            pg_loss = -_reduce_tokens(surr, mask, algo, cfg.max_len)
+            kl_tokens = _token_kl(policy_lp, ref_lp)
+            kl = (kl_tokens * mask).sum() / n_tok_total
+            loss = pg_loss + kl_coef * _reduce_tokens(kl_tokens, mask, algo, cfg.max_len)
 
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(agent.parameters(), cfg.grad_clip)
+            torch.nn.utils.clip_grad_norm_(agent.parameters(), cfg.grad_clip, error_if_nonfinite=True)
             opt.step()
             last = {"pg_loss": float(pg_loss.item()), "kl": float(kl.item()),
                     "loss": float(loss.item()),
@@ -185,35 +165,35 @@ def train_policy_gradient(prior, agent, vocab, scorer, cfg, device="cpu", log_ev
                     "epoch": ep}
 
         with torch.no_grad():
-            tok_new, _ = agent.token_logp(seqs)
+            tok_new, _, new_lp = agent.token_distribution(seqs, cfg.temperature)
+            prior_kl = float(((_token_kl(new_lp, ref_lp) * mask).sum() / n_tok_total).item())
             logp_new = tok_new.sum(1).cpu().numpy()
         nt = n_tok.cpu().numpy()
-        lo = logp_old.cpu().numpy()
-        kl_hat = approx_kl(logp_new, lo, n_tokens=nt)
-        cf = (clip_fraction(np.exp(np.clip((logp_new - lo) / nt, -K3_MAX_D, K3_MAX_D)), clip)
+        # Use the actual action ratios. Averaging log ratios by sequence first
+        # lets opposite token changes cancel and masks trust-region violations.
+        token_delta = (tok_new - tok_old)[mask.bool()].cpu().numpy()
+        kl_hat = approx_kl(token_delta, np.zeros_like(token_delta))
+        cf = (clip_fraction(np.exp(np.clip(token_delta, -K3_MAX_D, K3_MAX_D)), clip)
               if use_clip else 0.0)
-
-        # Adaptive KL coefficient (Schulman et al.'s dual-descent variant). Off unless a
-        # target is given: a fixed coefficient is one fewer moving part, and a target is
-        # worth setting only once a run has shown the KL drifting.
+        used_coef = kl_coef
         if kl_target:
-            if kl_hat > 1.5 * kl_target:
+            if prior_kl > 1.5 * kl_target:
                 kl_coef = min(kl_coef * 1.5, 10.0)
-            elif kl_hat < kl_target / 1.5:
+            elif prior_kl < kl_target / 1.5:
                 kl_coef = max(kl_coef / 1.5, 1e-4)
 
-        replay.add([s_ for s_, v in zip(smis, valid) if v],
-                   [r for r, v in zip(score, valid) if v])
-        fresh = {s_ for s_ in smis if s_} - seen
+        replay.add(smis, score, keys)
+        unique = {key for key in keys if key}
+        fresh = unique - seen
         seen |= fresh
         m = {"step": step, "algo": algo, "advantage": adv_mode,
              **last,
-             "approx_kl": kl_hat, "kl_coef": kl_coef, "clip_frac": cf,
+             "approx_kl": kl_hat, "prior_kl_after": prior_kl, "kl_coef": used_coef, "clip_frac": cf,
              "score_mean": float(score.mean()),
              "score_max": float(score.max()) if score.size else 0.0,
              "adv_sd": float(np.std(adv)),
              "validity": float(valid.mean()),
-             "uniqueness": len({s_ for s_ in smis if s_}) / max(len(smis), 1),
+             "uniqueness": len(unique) / len(smis),
              "novel_frac": len(fresh) / max(len(smis), 1),
              "n_scaffolds": len({s_ for s_ in scaffolds if s_}),
              "prior_nll": float((-prior_logp).mean().item()),

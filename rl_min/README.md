@@ -1,137 +1,96 @@
-# `rl_min` — in-process policy-gradient generator
+# Stage 7 RL generator
 
-A self-contained DAP (REINVENT) trainer for SMILES. It exists because **Stage 7 of the
-shipped pipeline performed selection, not reinforcement learning**: it sampled 12,000
-molecules from a prior, scored them once, and kept the best. No parameter of any generator
-was ever updated, so the stage could not propose anything the prior was already unlikely to
-emit. `runs/rl/` contained only `rl.toml` — no checkpoint, no step log, no TensorBoard
-directory — and `stage7_scored_candidates.csv` has no `step` column.
+Stage 7 trains a SMILES policy against the configured predictive models. Use the
+standalone scorer only for a software check. Its reward uses molecular descriptors
+and a motif, so a gain on that objective gives no evidence for TNK1 inhibition.
 
-## The objective
+## Run the campaign on Slurm
 
+From the extracted `tnk1_pipeline` directory, with the packaged v3 data available,
+the diagnostic campaign includes all eight objectives and candidate generation.
+
+```bash
+bash hpc/setup_env.sh &&
+bash hpc/preflight.sh --skip-retro &&
+bash hpc/run_pipeline.sh full --skip-retro
 ```
-augmented_logP = log P_prior(x) + sigma * R(x)
-loss           = mean( (augmented_logP - log P_agent(x))^2 )
+
+Preflight runs the tests and checks the Slurm request. The last command submits
+the job. The diagnostic campaign skips route screening and final docking. External
+novelty checks still need registry access. See [HPC setup](../docs/HPC_COMPLETE_CAMPAIGN.md)
+for complete screening and cluster settings.
+
+The campaign writes each algorithm under its own directory in
+`runs/campaign_<id>/`. Read `campaign_status.json` for stage exits and
+`rl_comparison.csv` for the available training histories and matching candidate counts.
+A failed stage can leave no history. A missing candidate count means no matching
+completed cycle was available. Zero means a completed cycle retained no candidates.
+
+## Run a single objective
+
+Use these commands from the repository root on an allocated GPU node. This example
+assumes the configured processed directory already contains frozen v3 data and splits,
+the trained ADMET models and the exported critic or calibrated ensemble. Use the same
+configuration throughout. The prior stage also needs the configured molecule corpus.
+
+```bash
+export TNK1_CONFIG="$PWD/configs/hpc.yaml"
+python scripts/run_pipeline.py --version v3 --device cuda --only prior &&
+python scripts/run_stage0_check.py --version v3 --require rl --strict &&
+python scripts/run_pipeline.py --version v3 --device cuda --only rl --rl-algo dap
 ```
 
-The prior is frozen and acts as an implicit KL anchor. `sigma * R(x)` displaces the target
-toward high-reward molecules, and the agent regresses onto it. **Weights move.**
+For a previously prepared shared workspace, `bash hpc/run_sweeps.sh rl` submits the
+eight training objectives sequentially. That sweep uses the configured processed
+directory. A full campaign stores its artifacts separately.
 
-Because `sigma` and `R` multiply, the reward's *attainable range* is part of the
-hyperparameter. Calibrate `R` to span [0,1] before sweeping `sigma` or the two are
-confounded — the shipped reward topped out at 0.399, so a nominal `sigma=120` behaved
-like ≈48.
+## What the trainer does
 
-## Files
+The prior is selected by validation loss. Quality checks use the saved weights,
+vocabulary, maximum length and sampling temperature. Production training requires
+a passing `prior_qc.json` matching those inputs. Rebuild the prior if an older
+checkpoint lacks this record. The diagnostic override `--allow-weak-prior` cannot
+authorize a failed prior for pipeline training.
 
-| | |
+The default objective comes from `rl.strategy`. Use `--rl-algo` through the
+pipeline or `--algo` with `python -m rl_min.run_rl`. The command
+`python -m rl_min.run_rl --list-algos` lists the accepted configuration keys.
+
+| Objective | Update |
 |---|---|
-| `vocab.py` | multi-character SMILES tokeniser (`Cl`, `[nH]`, `%10` stay single tokens) |
-| `model.py` | `SmilesRNN` — the policy; whole-sequence NLL, EOS-masked sampling |
-| `train_prior.py` | MLE prior training; `EncodedCorpus` for the 788k store |
-| `dap.py` | the DAP loop **and the shared infrastructure**: `ReplayMemory`, `ScaffoldFilter`, `DAPConfig`. Every algorithm in `algos/` imports these rather than reimplementing them, so a fix to the replay buffer or the diversity filter reaches all eight |
-| `algos/` | the seven alternative objectives + the dispatch table (below) |
-| `algos/common.py` | objective-agnostic pieces: advantage transforms, PPO clipping, `approx_kl`, pessimistic reward, `weighted_geometric_mean`, Lagrangian multipliers, `intdiv`/`n_circles` diversity metrics |
-| `scorer.py` | `StandaloneScorer` (no feature store) / `PipelineScorer` (real surrogate) |
-| `run_rl.py` | driver; always measures the prior baseline first |
+| `dap` | Fit the agent log likelihood to the prior log likelihood plus the scaled reward |
+| `augmem` | Repeat the update on randomized representations from the replay buffer |
+| `ahc` | Fit the highest-scoring portion of the sampled batch and any replay examples |
+| `ppo` | Reuse a sampled batch with clipped action ratios |
+| `grpo` | Standardize group advantages and average token objectives per sequence |
+| `drgrpo` | Center group advantages and use a fixed token denominator |
+| `rloo` | Use a leave-one-out baseline for a single on-policy update |
+| `gflownet` | Optimize trajectory balance with a learned partition function and a prior anchor |
 
-## The eight objectives
+The sampler and likelihood use the same temperature and legal tokens. Samples
+without an end token receive zero reward. Equivalent SMILES share a canonical
+identity for diversity, scoring and replay. Each update uses one reward schedule
+step, including when its replay examples are rescored. Policy-gradient trainers
+compare the agent and prior distributions over legal next tokens at the sampled
+prefixes. `approx_kl` measures movement since the previous policy.
 
-`--algo` selects one; all share the prior, the scorer, the replay buffer and the diversity
-filter, so a comparison between them is a comparison of objectives and nothing else.
+## Read the results
 
-| `--algo` | what it optimises | why it is here |
-|---|---|---|
-| `dap` | `(logP_prior + sigma*R - logP_agent)^2` | **the default.** 1st of 25 on the PMO benchmark (Gao et al. 2022) |
-| `augmem` | DAP + whole-buffer replay x A, SMILES-randomised | Augmented Memory (Guo & Schwaller); best reported sample efficiency |
-| `ahc` | DAP on the top-k fraction of the batch only | Augmented Hill-Climb (Thomas et al. 2022) |
-| `ppo` | clipped surrogate with batch reuse | Schulman et al. 2017; the baseline everyone knows |
-| `grpo` | batch-**standardised** advantage, no critic | Shao et al. 2024 |
-| `drgrpo` | centred advantage, no std division, no length norm | Dr. GRPO (Liu et al. 2025): removes two biases in GRPO |
-| `rloo` | REINFORCE with a leave-one-out baseline | Ahmadian et al. 2024; unbiased, no critic |
-| `gflownet` | trajectory balance, `P(x) ~ R(x)^beta` | Malkin et al. 2022. **Ranks 17th of 25 on PMO** — included to be falsifiable, not because it is expected to win |
+- `baseline.json` records a fresh sample from the frozen prior. When enabled,
+  calibration uses a separate sample and the final uncertainty penalties.
+- `history.csv` records the training trajectory. The changing reward schedule and
+  scaffold filter affect these scores.
+- `meta.json` records the algorithm, sampling settings, scoring artifacts, calibration,
+  `agent_evaluation`, `reward_delta`, status and any rejection reason. Compare the
+  agent and prior under the same fixed reward, seed, temperature and sample count.
+  A positive delta describes that sample. Repeat across seeds to assess stability.
+- `best_molecules.csv` contains retained examples rescored at the fixed reward.
+  Stage 8 draws a new pool from the verified `agent.pt`.
+- Aborted runs, collapsed runs and runs with no positive training or evaluation
+  rewards return a failure status. A diagnostic `rejected_agent.pt` cannot enter
+  Stage 8. Older agents without completion metadata need a fresh RL run.
 
-```bash
-python -m rl_min.run_rl --list-algos          # the table above, with each one's extra config keys
-```
-
-Per-algorithm hyperparameters live under `rl.<algo>` in the config and are listed by
-`--list-algos`. `run_rl.py` **refuses to start** if it finds an `rl.<algo>` key it does not
-read, so a typo in a sweep config fails immediately rather than silently using the default.
-
-## Usage
-
-```bash
-# 1. train the prior on every molecule in the store (~2-3 h on an RTX 4060)
-python -m rl_min.train_prior \
-  --corpus ../../ml_research/features/unique_molecules_788k.parquet \
-  --smiles-col canonical_smiles --out data/processed/rl_min \
-  --epochs 40 --batch 512 --hidden 512 --layers 3
-
-# 2. run RL against a reward that needs no feature store (validates the machinery)
-python -m rl_min.run_rl \
-  --prior data/processed/rl_min/prior.pt \
-  --vocab data/processed/rl_min/vocab.txt \
-  --out runs/rl_min --steps 300 --sigma 120
-```
-
-For the real surrogate reward, pass `--scorer pipeline`: `run_rl.py` then builds the
-`Ensemble` / `Scorer` stack itself and wraps it in `PipelineScorer`. This is what the
-pipeline's `rl` stage does — `scripts/run_pipeline.py` invokes `python -m rl_min.run_rl`
-directly, so there is no notebook and no separate REINVENT process in the loop.
-
-```bash
-# a non-default objective, against the real surrogate
-python -m rl_min.run_rl --scorer pipeline --algo augmem --version v4
-
-# through the pipeline (writes runs/rl_<algo>/ for anything but dap)
-python scripts/run_pipeline.py --only rl --rl-algo grpo --version v4
-
-# all eight on the HPC, 2 concurrent GPU tasks
-bash hpc/run_sweeps.sh rl
-```
-
-## The number that matters
-
-`run_rl.py` scores 2,000 prior samples **before** training starts. Without that baseline you
-cannot distinguish "the policy improved" from "we drew more samples" — which is exactly why
-the v1 scorecard cannot support its RL claim.
-
-Measured on a 12,000-molecule corpus with a 1.47M-parameter prior (RTX 3050, 240 steps):
-
-```
-prior baseline reward     0.069
-agent, last 10 steps      0.544      7.8x
-validity        0.44  ->  0.91
-uniqueness              ~0.98        (no mode collapse)
-scaffolds/batch   27  ->  48
-```
-
-Validity *rising* under reward pressure is the signature of a policy that generalised,
-rather than one that memorised a single high-scoring scaffold. On the full 788k corpus
-expect a stronger prior (85–95% validity) and correspondingly better agent output.
-
-## Debugging a run that does not learn
-
-In this order:
-
-1. **Reward range.** If `R` never exceeds ~0.4, your effective `sigma` is a third of what
-   you set. Use `tnk1.rl.reward.calibrate_centre` on a fresh sample from the prior.
-2. **`sigma`.** Too low and the prior dominates; too high and the agent collapses onto one
-   scaffold. Watch `n_scaffolds` per batch — a fall to 1–2 is mode collapse.
-3. **The critic.** If your surrogate ranks worse than a Stage 2 baseline (it did: Spearman
-   0.264 vs Random Forest's 0.626), the policy is climbing noise. Fix the surrogate first.
-4. **Prior validity.** Below ~80%, most samples score 0 and the gradient sees only
-   failures. Experience replay mitigates this but cannot substitute for a usable prior.
-
-## Tests
-
-`tests/test_rl_min.py` (19) covers the tokeniser, the model, DAP and the scorers;
-`tests/test_rl_algos.py` (33) covers `algos/` and the shared transforms in `common.py`.
-
-The decisive one is `test_one_dap_step_changes_the_agent_but_not_the_prior` — if it fails,
-the stage has regressed to selection, which is the exact defect `rl_min` exists to fix.
-
-Both files run without torch installed: `rl_min/__init__.py` uses a lazy PEP 562
-`__getattr__`, so `rl_min.algos.common` and its transforms are importable and testable on a
-machine with no GPU stack. Tests needing torch skip themselves.
+`novel_frac` in training is the fraction of molecules first seen during that run.
+`novel_vs_measured` counts structures absent from the measured dataset by first
+InChIKey block. Neither metric establishes global novelty. Measured inhibition
+requires experimental testing.

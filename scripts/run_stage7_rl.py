@@ -53,11 +53,12 @@ def main():
     elif a.cmd == "serve":
         from tnk1.uq.ensemble import Ensemble
         from tnk1.baselines.features import morgan_count
-        ens = Ensemble(cfg, C.store, C.desc_store(), C.proc / "ensemble", a.device)
-        cal, ad = pickle.load(open(C.proc / "calibrator.pkl", "rb")), pickle.load(open(C.proc / "ad.pkl", "rb"))
-        bundles = torch.load(C.proc / "admet_bundles.pt", weights_only=False)
+        from tnk1.zoo.deployment import load_scoring_stack
+        ens, cal, ad = load_scoring_stack(C)
+        bundles = torch.load(C.proc / "admet_bundles.pt", weights_only=False, map_location=a.device)
         ref = lambda smi, e: (e.latent(smi), morgan_count(smi))
-        serve(Scorer(cfg, ens, cal, ad, ref, bundles, C.desc_scaler(), a.device), port=a.port)
+        desc = None if all('desc_scaler' in b for b in bundles.values()) else C.desc_scaler()
+        serve(Scorer(cfg, ens, cal, ad, ref, bundles, desc, a.device), port=a.port)
 
 
 if __name__ == "__main__":

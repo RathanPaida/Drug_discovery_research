@@ -2,7 +2,7 @@
 
 READ THIS BEFORE TRUSTING THE v3 RUN'S HEADLINE CONCLUSION.
 
-`RUN_REPORT_V3_HPC.md` section 3.7 reports that the Stage-8 audit gate rejected all 89
+`docs/reports/RUN_REPORT_V3_HPC.md` section 3.7 reports that the Stage-8 audit gate rejected all 89
 generated molecules because `|mu_ensemble - mu_GP|` was 1.18-2.37 (median 1.77) against a
 tolerance of 1.0, and reads that as "the signature of reward hacking". That reading may be
 wrong, and the fix is cheap.

@@ -1,24 +1,22 @@
 """Stage 3 orchestration: kinome multi-task training (Design A/B), LOKO lambda tuning, 3-phase TNK1 fine-tuning."""
 from __future__ import annotations
-import copy, json
-from pathlib import Path
 import numpy as np, pandas as pd, torch
 from .model import KinomeModel
-from .data import LabelledSet, DescStore, assay_index
+from .data import LabelledSet, assay_index
 from .trainer import run_epochs, predict
 from .weighting import sample_weights
-from .kinase_features import load_store
 from ..uq.metrics import full_report
 
 
 def _mk(df, kin_idx_map, desc_store, weights=None, tau=5.0):
-    valid = df.uniprot_id.isin(kin_idx_map)
-    if not valid.all():
-        df = df[valid].reset_index(drop=True)
-        if weights is not None:
-            weights = weights[valid]
-    y = np.where(df.censored.values == 1, np.where(np.isnan(df.pact.values), tau, df.pact.values), df.pact.values)       # censored rows: pact = upper bound (fallback tau)
+    if df.empty or not df.uniprot_id.isin(kin_idx_map).all():
+        raise ValueError("No labelled rows or kinase missing from the feature store")
+    y = np.where((df.censored.values == 1) & df.pact.isna().values, tau, df.pact.values)
+    if not np.isfinite(y).all() or not df.censored.isin([0, 1]).all():
+        raise ValueError("Invalid activity values or censor flags")
     w = df.weight.values if weights is None else weights * df.weight.values
+    if not np.isfinite(w).all() or (w < 0).any() or not (w > 0).any():
+        raise ValueError("Invalid training row weights")
     return LabelledSet(df.smiles.values, df.uniprot_id.map(kin_idx_map).values, assay_index(df.standard_type.values),
                        y, df.censored.values, w, desc_store)
 
@@ -30,9 +28,12 @@ def kinome_stage(cfg, df, store, desc_store, ssl_ckpt=None, design=None, lam=Non
     k = cfg["kinome_train"]; lam = k["lambda_sim"] if lam is None else lam
     kmap = {u: i for i, u in enumerate(store["ids"])}
     df = df[df.uniprot_id.isin(kmap)].reset_index(drop=True)
-    S = dict(zip(store["ids"], store["S"])); N = df.uniprot_id.value_counts().to_dict()
-    w = sample_weights(df.uniprot_id.values, S, N, lam, k["cap_n"])
     fold = balanced_group_folds(df.scaffold.values, int(1 / val_frac_groups), seed) == 0
+    if not fold.any() or fold.all():
+        raise ValueError("Kinome training requires at least two scaffold groups")
+    S = dict(zip(store["ids"], store["S"]))
+    N = df.loc[~fold, "uniprot_id"].value_counts().to_dict()
+    w = sample_weights(df.uniprot_id.values, S, N, lam, k["cap_n"])
     tr, va = _mk(df[~fold], kmap, desc_store, w[~fold]), _mk(df[fold], kmap, desc_store, w[fold])
     torch.manual_seed(seed)
     model = KinomeModel(cfg, store, design=design, head_type=head_type).to(device)
@@ -83,6 +84,9 @@ def finetune_tnk1(cfg, model, tnk1_train: pd.DataFrame, tnk1_val: pd.DataFrame |
                    batch_size=32, seed=seed, log=log)
     set_grad(model.parameters(), False)
     mp_tail = list(model.enc.W_m.parameters()) + list(model.enc.W_a.parameters()) + list(model.enc.attn.parameters()) + list(model.enc.norm.parameters())
+    if not three_phase:
+        # Plain fine-tuning and scratch controls must also train the input projection.
+        mp_tail = model.encoder_params() + model.kproj_params()
     set_grad(mp_tail + model.head_params(), True)
     p2 = ft["phase2"]
     opt = torch.optim.AdamW([{"params": mp_tail, "lr": p2["lr_enc"]}, {"params": model.head_params(), "lr": p2["lr_head"]}])
@@ -93,16 +97,25 @@ def finetune_tnk1(cfg, model, tnk1_train: pd.DataFrame, tnk1_val: pd.DataFrame |
     return model
 
 
-def loko_tune_lambda(cfg, df, store, desc_store, ssl_ckpt, related: list[str], device="cuda"):
+def loko_tune_lambda(cfg, df, store, desc_store, ssl_ckpt, related: list[str], device="cuda", *, desc_factory=None):
     """Pick lambda in {0,1,3,10} maximising mean zero-shot Spearman on held-out *related* kinases (excluding TNK1)."""
-    res = {}
-    for lam in cfg["kinome_train"]["lambda_grid"]:
-        sc = []
-        for held in related:
-            m = kinome_stage(cfg, df[df.uniprot_id != held], store, desc_store, ssl_ckpt, "B", lam, device=device)
-            te = df[(df.uniprot_id == held) & (df.censored == 0)]
-            kmap = {u: i for i, u in enumerate(store["ids"])}
-            mu, _ = predict(m, _mk(te, kmap, desc_store), device)
-            sc.append(full_report(te.pact.values, mu)["spearman"])
-        res[lam] = float(np.nanmean(sc)); print(f"[LOKO] lambda={lam}: mean Spearman={res[lam]:.3f}")
+    target = cfg["targets"]["tnk1"]
+    df = df[df.uniprot_id != target]
+    related = [u for u in dict.fromkeys(related) if u != target and u in store["ids"]
+               and df.loc[(df.uniprot_id == u) & (df.censored == 0), "pact"].nunique() > 1
+               and ((df.uniprot_id == u) & (df.censored == 0)).sum() >= 3]
+    if not related:
+        raise ValueError("No eligible non-TNK1 donor for leave-one-kinase-out tuning")
+    scores = {lam: [] for lam in cfg["kinome_train"]["lambda_grid"]}
+    kmap = {u: i for i, u in enumerate(store["ids"])}
+    for held in related:
+        train = df[df.uniprot_id != held]
+        te = df[(df.uniprot_id == held) & (df.censored == 0)]
+        ds = desc_factory(train) if desc_factory is not None else desc_store
+        for lam in scores:
+            m = kinome_stage(cfg, train, store, ds, ssl_ckpt, "B", lam, device=device)
+            mu, _ = predict(m, _mk(te, kmap, ds), device)
+            rho = full_report(te.pact.values, mu)["spearman"]
+            scores[lam].append(float(rho) if np.isfinite(rho) else 0.0)
+    res = {lam: float(np.mean(values)) for lam, values in scores.items()}
     return max(res, key=res.get), res

@@ -32,7 +32,7 @@ MODULES = [
     ("yaml", "core"), ("pyarrow", "core"),
     ("torch", "training + generation"), ("rdkit", "all chemistry stages"),
     ("xgboost", "stage 2 baselines"), ("gpytorch", "stage 2 Tanimoto GP"),
-    ("esm", "stage 3 pocket embeddings (optional: precomputed store can substitute)"),
+    ("esm", "stage 3 domain embeddings (optional for the KLIFS-only path)"),
     ("tdc", "stage 5 ADMET download (optional: local parquet can substitute)"),
     ("aizynthfinder", "stage 8 retrosynthesis (optional)"),
 ]
@@ -63,8 +63,8 @@ STAGE_FEATURES = {
              "kinome_similarity_scores.parquet"],
     # computes its own fingerprints/descriptors from the frozen table
     "baselines": [],
-    # kinase_features.build_kinase_store reads the similarity scores
-    "transfer": ["kinome_similarity_scores.parquet"],
+    # Store construction uses the configured kinase table.
+    "transfer": [],
     "uq": [],
     "admet": ["admet_7endpoints.parquet"],
     # 788k corpus: RL prior + DescStore keys. Fingerprints: the novelty Tanimoto scan.
@@ -72,16 +72,24 @@ STAGE_FEATURES = {
 }
 
 # Artifacts each stage needs its predecessors to have produced, under data/processed/.
-def stage_artifacts(version: str) -> dict[str, list[str]]:
-    return {
+def stage_artifacts(version: str, critic_backend='ensemble') -> dict[str, list[str]]:
+    stages = {
         "data": [],
         "baselines": [f"kinome_long_{version}.parquet", f"splits_{version}.json"],
         "transfer": [f"kinome_long_{version}.parquet", f"splits_{version}.json"],
         "uq": [f"kinome_long_{version}.parquet", "kinase_store.npz"],
-        "admet": ["desc_scaler.pkl"],
+        "admet": [],
         "rl": ["ensemble", "calibrator.pkl", "ad.pkl", "admet_bundles.pt",
                "kinase_store.npz", f"kinome_long_{version}.parquet"],
     }
+    if critic_backend != 'ensemble':
+        stages['rl'] = [f'{critic_backend}_bundle.pkl', 'admet_bundles.pt',
+                        f'kinome_long_{version}.parquet', f'splits_{version}.json']
+    else:
+        stages['rl'].extend(['ensemble/manifest.json', f'splits_{version}.json'])
+    stages['rl'].extend([f'kinome_long_{version}.parquet.sha256', 'rl_min/prior.pt',
+                         'rl_min/vocab.txt', 'rl_min/prior_qc.json'])
+    return stages
 
 
 def _check_modules() -> list[str]:
@@ -222,7 +230,7 @@ def _check_admet_bundle(proc: Path, cfg: dict) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--version", default="v1")
+    ap.add_argument("--version", default="v3")
     ap.add_argument("--config", default=None)   # None -> tnk1.utils.paths.default_config()
     ap.add_argument("--require", choices=sorted(STAGE_FEATURES), default=None,
                     help="exit 1 unless this stage is ready to run")
@@ -253,7 +261,7 @@ def main(argv=None) -> int:
         return 1
 
     feat_status = _check_feature_store()
-    artifacts = stage_artifacts(args.version)
+    artifacts = stage_artifacts(args.version, cfg.get('critic', {}).get('backend', 'ensemble'))
 
     print(f"\nStage readiness  (version={args.version}, processed={proc})")
     ready: dict[str, bool] = {}
@@ -266,9 +274,17 @@ def main(argv=None) -> int:
         # reported READY, and Stage 7 then failed inside `Ensemble.__init__`'s assert
         # after the operator had been told generation could run. `any()` consumes the
         # generator and actually answers the question.
-        if stage == "rl" and not need_art and not any((proc / "ensemble").glob("member_*.pt")):
+        if (stage == "rl" and "ensemble" in artifacts[stage] and not need_art
+                and not any((proc / "ensemble").glob("member_*.pt"))):
             need_art = ["ensemble/member_*.pt"]
         ready[stage] = not need_feat and not need_art
+        if stage == "rl" and ready[stage]:
+            from rl_min.artifacts import verify_configured_prior
+            try:
+                verify_configured_prior(cfg)
+            except (KeyError, TypeError, ValueError, OSError) as exc:
+                print(f"  [FAIL] RL prior QC: {exc}")
+                ready[stage] = False
         mark = "READY" if ready[stage] else "BLOCKED"
         print(f"  [{mark:<7}] {stage}")
         for f in need_feat:
@@ -276,14 +292,17 @@ def main(argv=None) -> int:
         for a in need_art:
             print(f"              missing artifact:     {proc / a}")
 
-    # PIPELINE_AUDIT.md §6.6: "Add a Stage-0 assertion that calls verify_features(strict=True)
+    # docs/PIPELINE_AUDIT.md §6.6: "Add a Stage-0 assertion that calls verify_features(strict=True)
     # and require_endpoints, so a run cannot *start* without its inputs. The checks exist;
     # wire them into run_stage0_check.py." This is that wiring.
     if args.strict:
         print("\nStrict preflight")
-        corrupt = {k: v for k, v in feat_status.items() if v not in ("ok", "absent")}
+        if not feat_status:
+            print("  [FAIL] missing or empty feature manifest")
+            return 1
+        corrupt = {k: v for k, v in feat_status.items() if v != "ok"}
         if corrupt:
-            print(f"  [FAIL] corrupt feature files: {corrupt}")
+            print(f"  [FAIL] missing or corrupt feature files: {corrupt}")
             return 1
         print(f"  [ok]   no corrupt feature files ({len(feat_status)} manifest entries)")
         rc = _check_admet_bundle(proc, cfg)
@@ -295,6 +314,8 @@ def main(argv=None) -> int:
         print(f"FAIL: core modules missing: {missing_core}")
         return 1
     if args.require:
+        if args.require == "rl" and not args.strict and _check_admet_bundle(proc, cfg):
+            return 1
         if ready[args.require]:
             print(f"OK: stage '{args.require}' is ready to run.")
             return 0

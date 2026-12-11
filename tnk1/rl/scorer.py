@@ -17,6 +17,23 @@ class Scorer:
         self.components = R.COMPONENTS_V2 if self.use_v2 else R.COMPONENTS
         self.calibrated = False
 
+    @classmethod
+    def from_context(cls, ctx):
+        """Load the same frozen predictors and feature transforms for RL and evaluation."""
+        import torch
+        from ..baselines.features import morgan_count
+        from ..zoo.deployment import load_scoring_stack
+        predictor, cal, ad, meta = load_scoring_stack(ctx, include_metadata=True)
+        bundles = torch.load(ctx.proc / "admet_bundles.pt", weights_only=False, map_location=ctx.device)
+        missing = sorted(set(R.REQUIRED_ENDPOINTS) - set(bundles))
+        if missing:
+            raise ValueError(f"Missing required ADMET models: {missing}")
+        desc = None if all(b.get("desc_scaler") is not None for b in bundles.values()) else ctx.desc_scaler()
+        scorer = cls(ctx.cfg, predictor, cal, ad, lambda s, e: (e.latent(s), morgan_count(s)),
+                     bundles, desc, ctx.device)
+        scorer.training_metadata = meta
+        return scorer
+
     def _weights(self):
         rl = self.cfg["rl"]
         return rl["weights_v2"] if self.use_v2 else rl["weights"]
@@ -37,40 +54,35 @@ class Scorer:
         """The beta the NEXT scored batch will use. Log it; a drifting schedule is
         otherwise invisible until the results look wrong."""
         rl = self.cfg["rl"]
-        return R.beta_schedule(self.step, rl["beta_explore"], rl["beta_final"],
+        return R.beta_schedule(self.step + 1, rl["beta_explore"], rl["beta_final"],
                                rl["beta_explore_steps"], rl["steps"])
 
     def calibrate(self, smiles: list[str], target_frac: float | None = None) -> dict:
-        """Re-centre the potency and selectivity sigmoids on this generator's own output.
-
-        THIS IS NOT OPTIONAL, and until now it only ever happened inside the v2 notebook,
-        which mutated its in-memory cfg. Every script entry point (run_stage7_rl.py,
-        run_stage8_cycle.py) therefore still ran with the Cycle-01 literals pot_c=7.0 and
-        sel_c=1.2 -- and sel_c=1.2 sits above the ENTIRE pool's maximum mu_sel of 0.25, so
-        r_sel averaged 0.0089 and the 2.0 weight bought a near-constant 0.38x penalty with
-        no gradient in it. Calibrating here closes that gap for every caller.
-
-        Call once with a prior sample before training. Returns the centres it set.
-        """
+        """Centre the sigmoids on their actual inputs at the final uncertainty penalty."""
         rl = self.cfg["rl"]
         frac = rl.get("calibrate_target_frac", 0.30) if target_frac is None else target_frac
         res = self.score(smiles, advance=False)
-        # Rows that failed to parse are left as exact 0.0 by `score`, and a real predicted
-        # pIC50 is never exactly 0.0; calibrating on those zeros would drag both centres
-        # down and undo the fix this method exists to apply.
-        mu = np.asarray(res["mu"], float)
-        use = np.isfinite(mu) & (mu != 0.0)
+        potency = np.asarray(res["mu"], float) - rl["beta_final"] * np.asarray(res["sigma_epi"], float)
+        selectivity = np.asarray(res["mu_sel"], float) - rl["gamma"] * np.asarray(res["sigma_sel"], float)
+        use = res["scorable"] & np.isfinite(potency) & np.isfinite(selectivity)
         if use.sum() < 50:
             raise ValueError(
                 f"only {int(use.sum())} scorable molecules in the calibration sample; "
                 "calibrating a sigmoid centre on this few is meaningless")
-        rl["pot_c"] = R.calibrate_centre(mu[use], frac)
-        rl["sel_c"] = R.calibrate_centre(np.asarray(res["mu_sel"])[use], frac)
+        rl["pot_c"] = R.calibrate_centre(potency[use], frac)
+        rl["sel_c"] = R.calibrate_centre(selectivity[use], frac)
         self.calibrated = True
         return {"pot_c": rl["pot_c"], "sel_c": rl["sel_c"], "n": int(use.sum()),
-                "target_frac": frac}
+                "target_frac": frac, "beta": rl["beta_final"], "gamma": rl["gamma"],
+                "meaning": "Relative reward centres, not acceptance thresholds",
+                "absolute_selectivity_threshold": self.cfg.get('al', {}).get('exploit_min_sel', 1.5)}
 
     def score(self, smiles: list[str], advance: bool = True) -> dict:
+        # Bound GPU and descriptor memory during calibration and Stage 8.
+        if not advance and len(smiles) > 512:
+            parts = [self.score(smiles[i:i + 512], advance=False) for i in range(0, len(smiles), 512)]
+            return {k: parts[0][k] if k == "beta" else np.concatenate([p[k] for p in parts])
+                    for k in parts[0]}
         from ..admet.admet import predict_endpoint
         from ..admet.filters import medchem_profile
         rl, w = self.cfg["rl"], self._weights()
@@ -87,21 +99,35 @@ class Scorer:
             beta = R.beta_schedule(self.step, rl["beta_explore"], rl["beta_final"], rl["beta_explore_steps"], rl["steps"])
         else:
             beta = rl["beta_final"]                          # offline scoring (Stage 8) uses the converged, pessimistic beta
-        prof = [medchem_profile(s) for s in smiles]
-        valid = np.array([p is not None for p in prof])
+        prof = [medchem_profile(s) if s and "." not in s and "*" not in s else None for s in smiles]
+        valid = np.array([p is not None for p in prof], dtype=bool)
         n = len(smiles)
         out = {c: np.zeros(n) for c in set(R.COMPONENTS) | set(R.COMPONENTS_V2)}
         out["R"] = np.zeros(n); out["mu"] = np.zeros(n); out["sigma_epi"] = np.zeros(n)
-        for k in ("sigma_ale", "mu_sel", "sigma_sel", "d_lat"): out[k] = np.zeros(n)
+        for k in ("sigma_ale", "mu_sel", "sigma_sel", "d_lat", "d_fp"): out[k] = np.zeros(n)
+        out["scorable"] = valid
+        for name in ("tox_herg_prob", "tox_ames_prob", "sa_score", "qed_score", "rot_bonds", "mol_weight"):
+            out[name] = np.full(n, np.nan)
         if not valid.any():
             return {"beta": beta, **out}
         vi = np.where(valid)[0]; vs = [smiles[i] for i in vi]
         panel = [self.tnk1] + self.off
         mu_m, lv_m = self.ens.predict_members(vs, panel)
+        if (mu_m.ndim != 3 or mu_m.shape[0] == 0 or mu_m.shape[1:] != (len(vs), len(panel))
+                or lv_m.shape != mu_m.shape):
+            raise ValueError("Target panel prediction shape mismatch")
+        if not np.isfinite(mu_m).all() or not np.isfinite(lv_m).all():
+            raise ValueError('Nonfinite target/off-target predictions; refusing to score missing panel evidence')
         d = decompose(mu_m[..., 0], lv_m[..., 0])
-        sel = selectivity_stats(mu_m[..., 0], mu_m[..., 1:])
+        sel = selectivity_stats(mu_m[..., 0], mu_m[..., 1:],
+                               joint_members=getattr(self.ens, 'joint_member_covariance', True))
         Z, FP = self.ad_ref_fn(vs, self.ens)
-        d_lat, _ = self.ad.distances(Z, FP)
+        d_lat, d_fp = self.ad.distances(Z, FP)
+        if not np.isfinite(d_fp).all():
+            raise ValueError("Nonfinite fingerprint applicability distance")
+        out["d_fp"][vi] = d_fp
+        if not np.isfinite(d_lat).all() or not np.isfinite(self.ad.d_thr_lat):
+            raise ValueError("Nonfinite applicability distance or threshold")
         ep = {k: predict_endpoint(b, vs, self.ds, self.dev)[0] for k, b in self.admet.items()}
         P = lambda k: np.array([p[k] for p in (prof[i] for i in vi)])
         # fail-closed: raises if any endpoint model is absent (see reward.require_endpoints)
@@ -157,7 +183,6 @@ class Scorer:
         for name, values in {"tox_herg_prob": herg, "tox_ames_prob": ames,
                              "sa_score": P("sa"), "qed_score": P("qed"),
                              "rot_bonds": P("n_rot"), "mol_weight": P("mw")}.items():
-            out[name] = np.full(n, np.nan)
             out[name][vi] = values
         out["R"][vi], out["mu"][vi], out["sigma_epi"][vi] = total, d["mu"], d["sigma_epi"]
         out["sigma_ale"][vi], out["mu_sel"][vi], out["sigma_sel"][vi], out["d_lat"][vi] = d["sigma_ale"], sel["mu_sel"], sel["sigma_sel"], d_lat

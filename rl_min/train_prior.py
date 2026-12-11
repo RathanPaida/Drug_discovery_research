@@ -23,12 +23,11 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from rdkit import Chem, RDLogger
+from rdkit import Chem
 
 from .model import SmilesRNN
-from .vocab import Vocabulary, is_lossless, pad_batch
-
-RDLogger.DisableLog("rdApp.*")
+from .scorer import _parse
+from .vocab import Vocabulary, is_lossless, pad_batch, tokenize
 
 
 # ────────────────────────────────────────────────────────────── corpus loading
@@ -55,7 +54,7 @@ def load_corpus(path: str, smiles_col: str = "smiles", limit: int | None = None)
 def _canon_chunk(chunk):
     out = []
     for s in chunk:
-        m = Chem.MolFromSmiles(s)
+        m = _parse(s)
         if m is None:
             continue
         c = Chem.MolToSmiles(m)
@@ -129,7 +128,12 @@ def train(corpus, out_dir, epochs=10, batch=128, lr=1e-3, hidden=512, layers=3,
     rng = np.random.RandomState(seed)
     out = Path(out_dir); out.mkdir(parents=True, exist_ok=True)
 
-    corpus = [s for s in corpus if len(s) <= max_len - 2]
+    if max_len < 2 or not np.isfinite(lr) or lr <= 0 or not 0 <= dropout < 1:
+        raise ValueError("Invalid prior learning rate, sequence length or dropout")
+    # The sampler emits at most max_len actions after BOS, including the EOS action.
+    corpus = [s for s in corpus if s and len(tokenize(s)) + 1 <= max_len]
+    if len(corpus) < 2 or epochs < 1 or batch < 1 or not 0 < val_frac < 1:
+        raise ValueError("Prior training requires train and validation rows, positive epochs and batch size")
     vocab = Vocabulary.from_smiles(corpus)
     vocab.save(out / "vocab.txt")
 
@@ -163,30 +167,38 @@ def train(corpus, out_dir, epochs=10, batch=128, lr=1e-3, hidden=512, layers=3,
             loss = model.nll(seqs).mean()
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0, error_if_nonfinite=True)
             opt.step()
-            tot += float(loss.item()); nb += 1
+            tot += float(loss.item()) * len(seqs)
+            nb += len(seqs)
         model.eval()
         with torch.no_grad():
-            vl = [float(model.nll(s).mean()) for s in batches(val_i, batch)]
-        v = float(np.mean(vl))
+            v = sum(model.nll(s).sum().item() for s in batches(val_i, batch)) / len(val_i)
+        if not np.isfinite(v):
+            raise FloatingPointError("Nonfinite prior validation loss")
         sched.step(v)
         flag = ""
         if v < best:
-            best = v; model.save(out / "prior.pt"); flag = "  *"
+            best = v; model.save(out / "prior.pt", vocab); flag = "  *"
         print(f"  epoch {ep:>3}/{epochs}  train_nll {tot/max(nb,1):8.3f}  "
               f"val_nll {v:8.3f}  ({time.time()-te:.0f}s){flag}")
     print(f"[prior] best val_nll {best:.3f} -> {out/'prior.pt'}")
-    return model, vocab
+    # Quality control must measure the actual checkpoint consumed by RL.
+    return SmilesRNN.load(out / "prior.pt", device).eval(), vocab
 
 
-def sample_report(model, vocab, n=2000, device="cpu", train_set=None):
-    seqs, _ = model.sample_with(vocab, n, device=device)
-    smis = [vocab.decode(r) for r in seqs]
-    mols = [Chem.MolFromSmiles(s) if s else None for s in smis]
-    ok = [Chem.MolToSmiles(m) for m in mols if m is not None]
+def sample_report(model, vocab, n=2000, device="cpu", train_set=None, max_len=128, temperature=1.0):
+    if n < 1:
+        raise ValueError("Prior QC requires a positive sample size")
+    ok = []
+    for start in range(0, n, 512):
+        seqs, _ = model.sample_with(vocab, min(512, n - start), max_len, device, temperature)
+        for smile in vocab.decode_generated(seqs):
+            mol = _parse(smile)
+            if mol is not None:
+                ok.append(Chem.MolToSmiles(mol))
     uniq = set(ok)
-    rep = {"validity": round(len(ok) / n, 4),
+    rep = {"validity": len(ok) / n, "n": n, "max_len": max_len, "temperature": temperature,
            "uniqueness": round(len(uniq) / max(len(ok), 1), 4)}
     if train_set is not None:
         rep["novelty"] = round(len(uniq - set(train_set)) / max(len(uniq), 1), 4)
@@ -194,7 +206,6 @@ def sample_report(model, vocab, n=2000, device="cpu", train_set=None):
 
 
 def main(argv=None) -> int:
-    import json
     import os
 
     from tnk1.utils.common import load_config
@@ -221,7 +232,8 @@ def main(argv=None) -> int:
     ap.add_argument("--lr", type=float, default=1e-3)
     ap.add_argument("--limit", type=int, default=None,
                     help="cap the corpus (debugging only; omit to use every molecule)")
-    ap.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1),
+    cpus = int(os.environ.get("SLURM_CPUS_PER_TASK", os.cpu_count() or 2))
+    ap.add_argument("--workers", type=int, default=max(1, cpus - 1),
                     help="processes for RDKit canonicalisation")
     ap.add_argument("--qc-n", type=int, default=2000)
     ap.add_argument("--min-validity", type=float, default=None,
@@ -231,6 +243,8 @@ def main(argv=None) -> int:
     ap.add_argument("--config", default=None)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args(argv)
+    if a.workers < 1 or ("SLURM_CPUS_PER_TASK" in os.environ and a.workers > cpus):
+        ap.error("--workers must be positive and within the Slurm CPU allocation")
 
     cfg = load_config(a.config)
     rm = cfg.get("rl_min", {}) or {}
@@ -254,20 +268,31 @@ def main(argv=None) -> int:
     out = Path(a.out) if a.out else Path(cfg["paths"]["processed"]) / "rl_min"
     out.mkdir(parents=True, exist_ok=True)
 
+    max_len = int(rm.get("max_len", 128))
+    temperature = float(rm.get("temperature", 1.0))
+    if max_len < 2 or not np.isfinite(temperature) or temperature <= 0:
+        ap.error("Invalid rl_min.max_len or temperature")
+    if a.limit is not None and a.limit < 2:
+        ap.error("--limit must leave at least two molecules")
+    if a.qc_n < 1 or not 0 <= min_validity <= 1:
+        ap.error("Require positive --qc-n and a validity threshold in [0, 1]")
     raw = load_corpus(corpus_path, smiles_col, a.limit)
     print(f"[prior] loaded {len(raw):,} raw SMILES from {corpus_path} (column {smiles_col!r})")
     corpus = canonicalise(raw, workers=a.workers)
     del raw
     model, vocab = train(corpus, out, epochs=epochs, batch=batch, lr=a.lr,
                          hidden=hidden, layers=layers, emb=a.emb, dropout=dropout,
-                         device=a.device)
-    qc = sample_report(model, vocab, a.qc_n, a.device, corpus)
+                         device=a.device, max_len=max_len)
+    qc = sample_report(model, vocab, a.qc_n, a.device, corpus, max_len, temperature)
     print("[prior] sample QC:", qc)
     qc.update({"min_validity": min_validity, "corpus": str(corpus_path),
                "n_corpus": len(corpus), "epochs": epochs, "hidden": hidden,
                "layers": layers, "dropout": dropout})
     qc["passed"] = bool(qc["validity"] >= min_validity)
-    Path(out, "prior_qc.json").write_text(json.dumps(qc, indent=2))
+    from tnk1.utils.common import sha256_file, write_json_atomic
+    qc.update(prior_sha256=sha256_file(out / "prior.pt"), vocab_sha256=sha256_file(out / "vocab.txt"),
+              override=bool(a.allow_weak_prior and not qc["passed"]))
+    write_json_atomic(out / "prior_qc.json", qc)
 
     if not qc["passed"]:
         # This is a GATE in configs/default.yaml ("DAP cannot rescue a prior that emits
@@ -275,11 +300,11 @@ def main(argv=None) -> int:
         # happily proceeded to burn hours of RL on an unusable prior. Fail closed.
         msg = (f"[prior] FAIL: validity {qc['validity']:.1%} < gate {min_validity:.0%}. "
                f"DAP cannot rescue a prior this weak -- train more epochs or on a larger "
-               f"corpus. Re-run with --allow-weak-prior to override deliberately.")
+               f"corpus. Pipeline RL requires a passing prior.")
         print(msg)
         if not a.allow_weak_prior:
             return 1
-        print("[prior] --allow-weak-prior set; continuing despite the failed gate")
+        print("[prior] Diagnostic checkpoint only. Pipeline RL will reject this prior.")
     print(f"[prior] artifacts -> {out}")
     return 0
 

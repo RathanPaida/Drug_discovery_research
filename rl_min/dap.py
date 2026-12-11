@@ -48,21 +48,52 @@ class DAPConfig:
     seed: int = 42
 
 
+    def __post_init__(self):
+        for key in ("steps", "batch_size", "max_len", "df_bucket", "lr", "temperature", "grad_clip", "sigma"):
+            value = getattr(self, key)
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError(f"{key} must be finite and positive")
+        if self.max_len < 2:
+            raise ValueError("max_len must allow at least one token and EOS")
+        if min(self.replay_batch, self.replay_size) < 0 or not 0 <= self.df_min_score <= 1:
+            raise ValueError("Invalid replay size or diversity threshold")
+
+
+def prepare_policy(prior, agent, vocab, cfg, device):
+    if prior is agent:
+        raise ValueError("The agent must be separate from the frozen prior")
+    torch.manual_seed(cfg.seed)
+    prior.check_vocab(vocab)
+    agent.check_vocab(vocab)
+    prior.to(device).eval().requires_grad_(False)
+    agent.to(device).train().requires_grad_(True)
+    # cuDNN RNN backward needs training mode. Disable dropout so the policy
+    # being differentiated is the same one that sampled the actions.
+    agent.rnn.dropout = 0.0
+
+
 @dataclass
 class ReplayMemory:
     size: int = 100
     smiles: list = field(default_factory=list)
     scores: list = field(default_factory=list)
+    identities: list = field(default_factory=list)
 
-    def add(self, smis, scores):
-        for s, r in zip(smis, scores):
-            if s and s not in self.smiles:
-                self.smiles.append(s)
-                self.scores.append(float(r))
-        if len(self.smiles) > self.size:
-            order = np.argsort(self.scores)[::-1][: self.size]
-            self.smiles = [self.smiles[i] for i in order]
-            self.scores = [self.scores[i] for i in order]
+    def add(self, smis, scores, identities=None):
+        # Preserve an encodable sampled string but allocate one slot per molecule.
+        keys = smis if identities is None else identities
+        if len(smis) != len(scores) or len(keys) != len(smis):
+            raise ValueError("Replay inputs have different lengths")
+        entries = dict(zip(self.identities, zip(self.smiles, self.scores)))
+        for s, r, key in zip(smis, scores, keys):
+            if not np.isfinite(r):
+                raise ValueError("Nonfinite replay score")
+            if s and key and r > 0:
+                entries[key] = (s, float(r))
+        ordered = sorted(entries, key=lambda k: entries[k][1], reverse=True)[:self.size]
+        self.identities = ordered
+        self.smiles = [entries[k][0] for k in ordered]
+        self.scores = [entries[k][1] for k in ordered]
 
     def sample(self, n, rng):
         if not self.smiles:
@@ -76,16 +107,65 @@ class ScaffoldFilter:
     def __init__(self, bucket=25, min_score=0.4):
         self.bucket, self.min_score, self.counts = bucket, min_score, defaultdict(int)
 
+    def full(self, scaffold):
+        return scaffold is not None and self.counts.get(scaffold, 0) >= self.bucket
+
     def __call__(self, scaffolds, scores):
         out = np.asarray(scores, dtype=float).copy()
         for i, (sc, r) in enumerate(zip(scaffolds, scores)):
             if sc is None:
                 continue
-            if self.counts[sc] >= self.bucket:
+            if self.full(sc):
                 out[i] = 0.0
             elif r >= self.min_score:
                 self.counts[sc] += 1
         return out
+
+
+def score_rollout(seqs, vocab, scorer, dfilter, replay=None, *, purge=True):
+    """Score sampled and replayed actions together under one reward schedule step."""
+    smis = vocab.decode_generated(seqs)
+    n = len(smis)
+    old = list(replay.smiles) if replay is not None else []
+    batch = smis + old
+    res = scorer(batch)
+    values = np.asarray(res["score"], dtype=float)
+    valid = np.asarray(res.get("valid", [bool(s) for s in batch]), dtype=bool)
+    scaffolds = list(res.get("scaffold", [None] * len(batch)))
+    identities = list(res.get("identity", batch))
+    if (values.shape != (len(batch),) or valid.shape != values.shape
+            or len(scaffolds) != len(batch) or len(identities) != len(batch)):
+        raise ValueError("Scorer must return one aligned row per sample")
+    if not np.isfinite(values).all() or np.any((values < 0) | (values > 1)):
+        raise ValueError("Expected finite rewards in [0, 1]")
+    valid = valid & np.array([bool(s) for s in batch], dtype=bool)
+    values = np.where(valid, values, 0.0)
+    keys = [key if ok else "" for key, ok in zip(identities, valid)]
+    scaffolds = [sc if ok else None for sc, ok in zip(scaffolds, valid)]
+    score = dfilter(scaffolds[:n], values[:n])
+    if old:
+        refreshed = values[n:]
+        if purge:
+            for i, sc in enumerate(scaffolds[n:]):
+                if dfilter.full(sc):
+                    refreshed[i] = 0.0
+        replay.smiles, replay.scores, replay.identities = [], [], []
+        replay.add(old, refreshed, keys[n:])
+    return smis, score, valid[:n], scaffolds[:n], keys[:n]
+
+
+def batch_with_replay(seqs, score, replay, vocab, count, rng):
+    """Pad generated trajectories and replay examples to one width."""
+    smiles, rewards = replay.sample(count, rng)
+    if not smiles:
+        return seqs, score
+    previous = encode_batch(vocab, smiles, seqs.device)
+    width = max(seqs.size(1), previous.size(1))
+
+    def pad(t):
+        return torch.nn.functional.pad(t, (0, width - t.size(1)), value=vocab.pad)
+
+    return torch.cat([pad(seqs), pad(previous)], 0), np.concatenate([score, rewards])
 
 
 def train_dap(prior: SmilesRNN, agent: SmilesRNN, vocab: Vocabulary, scorer,
@@ -95,12 +175,7 @@ def train_dap(prior: SmilesRNN, agent: SmilesRNN, vocab: Vocabulary, scorer,
 
     Returns a list of per-step metric dicts."""
     rng = np.random.RandomState(cfg.seed)
-    torch.manual_seed(cfg.seed)
-
-    prior.to(device).eval()
-    for p in prior.parameters():          # the anchor must never move
-        p.requires_grad_(False)
-    agent.to(device).train()
+    prepare_policy(prior, agent, vocab, cfg, device)
 
     opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr)
     dfilter = ScaffoldFilter(cfg.df_bucket, cfg.df_min_score)
@@ -110,33 +185,14 @@ def train_dap(prior: SmilesRNN, agent: SmilesRNN, vocab: Vocabulary, scorer,
 
     for step in range(1, cfg.steps + 1):
         seqs, _ = agent.sample_with(vocab, cfg.batch_size, cfg.max_len, device, cfg.temperature)
-        smis = [vocab.decode(row) for row in seqs]
+        smis, score, valid, scaffolds, keys = score_rollout(
+            seqs, vocab, scorer, dfilter, replay)
 
-        res = scorer(smis)
-        score = np.asarray(res["score"], dtype=float)
-        valid = np.asarray(res.get("valid", [bool(s) for s in smis]), dtype=bool)
-        scaffolds = res.get("scaffold", [None] * len(smis))
-
-        score = dfilter(scaffolds, score)
-
-        # splice replayed high-scorers into the batch so the gradient sees successes
-        r_smis, r_scores = replay.sample(cfg.replay_batch, rng)
-        if r_smis:
-            r_seqs = encode_batch(vocab, r_smis, device)
-            n = max(seqs.size(1), r_seqs.size(1))
-            pad = lambda t: torch.nn.functional.pad(t, (0, n - t.size(1)), value=vocab.pad)
-            batch_seqs = torch.cat([pad(seqs), pad(r_seqs)], 0)
-            batch_score = np.concatenate([score, r_scores])
-        else:
-            batch_seqs, batch_score = seqs, score
-
-        # sample_with() put the agent in eval() to sample without dropout. cuDNN refuses to
-        # backprop through an RNN in eval mode, and leaving it there would also drop the
-        # regularisation out of the update, so switch back before building the loss.
+        batch_seqs, batch_score = batch_with_replay(seqs, score, replay, vocab, cfg.replay_batch, rng)
         agent.train()
-        agent_nll = agent.nll(batch_seqs)
+        agent_nll = agent.nll(batch_seqs, cfg.temperature)
         with torch.no_grad():
-            prior_nll = prior.nll(batch_seqs)
+            prior_nll = prior.nll(batch_seqs, cfg.temperature)
         s = torch.as_tensor(batch_score, dtype=torch.float32, device=device)
 
         augmented = -prior_nll + cfg.sigma * s        # prior_logP + sigma * score
@@ -144,12 +200,12 @@ def train_dap(prior: SmilesRNN, agent: SmilesRNN, vocab: Vocabulary, scorer,
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(agent.parameters(), cfg.grad_clip)
+        torch.nn.utils.clip_grad_norm_(agent.parameters(), cfg.grad_clip, error_if_nonfinite=True)
         opt.step()
 
-        replay.add([s_ for s_, v in zip(smis, valid) if v],
-                   [r for r, v in zip(score, valid) if v])
-        fresh = {s_ for s_ in smis if s_} - seen
+        replay.add(smis, score, keys)
+        unique = {key for key in keys if key}
+        fresh = unique - seen
         seen |= fresh
 
         m = {
@@ -158,7 +214,7 @@ def train_dap(prior: SmilesRNN, agent: SmilesRNN, vocab: Vocabulary, scorer,
             "score_mean": float(score.mean()),
             "score_max": float(score.max()) if score.size else 0.0,
             "validity": float(valid.mean()),
-            "uniqueness": len(set(s_ for s_ in smis if s_)) / max(len(smis), 1),
+            "uniqueness": len(unique) / len(smis),
             "novel_frac": len(fresh) / max(len(smis), 1),
             "n_scaffolds": len({s_ for s_ in scaffolds if s_}),
             "prior_nll": float(prior_nll.mean().item()),

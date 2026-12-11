@@ -1,23 +1,11 @@
-"""
-TNK1 Drug Discovery Pipeline: Comprehensive Novelty & Patentability Verification Module
-----------------------------------------------------------------------------------------
-Verifies molecular novelty across multiple global levels:
-  Level 1: Local In-House & Kinome Library (788k compounds, TNK1 curated points)
-           Checks 27-character Standard InChIKey and 14-character skeletal hash.
-  Level 2a: Global Chemical Universe (PubChem 115M+ substances via PUG REST)
-            Batch InChIKey query with robust error, timeout, and CID=0 handling.
-  Level 2b: UniChem 2.0 Global Registry (Cross-references 38 databases including
-            ChEMBL 34, DrugBank, SureChEMBL patents, PDB, Guide to Pharmacology, ZINC).
-  Level 3: Structural Novelty & Analog Distance (Morgan 2048-bit bit-packed Tanimoto)
-           Ensures candidate molecules are not close analogs (Tanimoto < 0.85)
-           of any known kinase inhibitor in the 788k kinome database.
-"""
+"""Screen exact registry matches, local connectivity and fingerprint similarity."""
 from __future__ import annotations
 import json
 import time
 import urllib.request
 import urllib.error
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Set
 
@@ -47,12 +35,15 @@ class NoveltyVerifier:
         # than swallowed (the previous bare `except: pass` left an EMPTY known-key set,
         # which makes every molecule look novel).
         self.store_status: Dict[str, str] = {}
+        self._store_rows = None
         self._load_local_store()
 
     @property
     def local_store_loaded(self) -> bool:
         """True only if the 788k key store loaded and is non-empty."""
-        return self.store_status.get("inchikeys") == "ok" and bool(self.known_inchikeys)
+        return (self.store_status.get("inchikeys") == "ok"
+                and self.store_status.get("tnk1_curated") == "ok"
+                and bool(self.known_inchikeys) and bool(self.known_inchikeys14))
 
     @property
     def fingerprints_loaded(self) -> bool:
@@ -66,6 +57,10 @@ class NoveltyVerifier:
         else:
             try:
                 df = pd.read_parquet(p_parq, columns=["inchikey", "inchikey14"])
+                if (df.empty or df.isna().any().any() or not df.inchikey.str.fullmatch(r"[A-Z]{14}-[A-Z]{10}-[A-Z]").all()
+                        or not df.inchikey.str[:14].eq(df.inchikey14).all()):
+                    raise ValueError("Empty or inconsistent InChIKey store")
+                self._store_rows = len(df)
                 self.known_inchikeys = set(df["inchikey"].dropna())
                 self.known_inchikeys14 = set(df["inchikey14"].dropna())
                 self.store_status["inchikeys"] = "ok" if self.known_inchikeys else "error: store empty"
@@ -78,12 +73,15 @@ class NoveltyVerifier:
         else:
             try:
                 df_tnk1 = pd.read_parquet(p_tnk1)
-                for s in df_tnk1["canonical_smiles"].dropna():
+                if df_tnk1.empty or df_tnk1.canonical_smiles.isna().any():
+                    raise ValueError("Missing curated reference structures")
+                for s in df_tnk1["canonical_smiles"]:
                     m = Chem.MolFromSmiles(s)
-                    if m:
-                        ik = Chem.MolToInchiKey(m)
-                        self.known_inchikeys.add(ik)
-                        self.known_inchikeys14.add(ik[:14])
+                    ik = Chem.MolToInchiKey(m) if m is not None else None
+                    if not ik:
+                        raise ValueError("Invalid curated reference structure")
+                    self.known_inchikeys.add(ik)
+                    self.known_inchikeys14.add(ik[:14])
                 self.store_status["tnk1_curated"] = "ok"
             except Exception as e:
                 self.store_status["tnk1_curated"] = f"error: {type(e).__name__}: {e}"
@@ -93,15 +91,13 @@ class NoveltyVerifier:
             self.store_status["fingerprints"] = "absent"
         else:
             try:
-                data = np.load(p_fps)
-                key = "packed_fps_256bytes"
-                if key not in data:
-                    self.store_status["fingerprints"] = (
-                        f"error: array '{key}' not in {p_fps.name} (found {list(data.keys())[:5]})"
-                    )
-                else:
-                    self.packed_fps = data[key]
-                    self.store_status["fingerprints"] = "ok"
+                with np.load(p_fps, allow_pickle=False) as data:
+                    packed = data["packed_fps_256bytes"]
+                if (packed.dtype != np.uint8 or packed.shape != (self._store_rows, 256)
+                        or not len(packed) or not packed.any()):
+                    raise ValueError("Fingerprint matrix does not match the key store")
+                self.packed_fps = packed
+                self.store_status["fingerprints"] = "ok"
             except Exception as e:
                 self.store_status["fingerprints"] = f"error: {type(e).__name__}: {e}"
 
@@ -117,8 +113,10 @@ class NoveltyVerifier:
     @staticmethod
     def smiles_to_inchikey(smiles: str) -> Tuple[Optional[str], Optional[str]]:
         """Converts canonical SMILES to (InChIKey, InChIKey14)."""
+        if not isinstance(smiles, str) or not smiles.strip() or "." in smiles or "*" in smiles:
+            return None, None
         mol = Chem.MolFromSmiles(smiles)
-        if mol is None:
+        if mol is None or not mol.GetNumHeavyAtoms():
             return None, None
         inchi = MolToInchi(mol)
         if not inchi:
@@ -153,38 +151,29 @@ class NoveltyVerifier:
         if not inchikeys:
             return result
 
-        url = "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/inchikey/cids/JSON"
-        data = ("inchikey=" + ",".join(inchikeys)).encode("utf-8")
-        req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/x-www-form-urlencoded"})
-
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                data_json = json.loads(resp.read().decode())
-                cids = [c for c in data_json.get("IdentifierList", {}).get("CID", []) if c > 0]
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                # PubChem's documented "no match for any key in the batch" answer.
-                return {ik: False for ik in inchikeys}
-            return result
-        except Exception:
-            return result
-
-        if not cids:
-            return {ik: False for ik in inchikeys}
-
-        # Some key in the batch matched; disambiguate per key.
-        for ik in inchikeys:
-            single_url = f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/inchikey/{ik}/cids/JSON"
+        # An unlabelled batch response cannot establish absence for each key.
+        for i, ik in enumerate(dict.fromkeys(inchikeys)):
+            if not ik:
+                continue
+            if i:
+                time.sleep(0.25)
+            url = f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/inchikey/{ik}/cids/JSON"
             try:
-                with urllib.request.urlopen(single_url, timeout=5) as s_resp:
-                    s_data = json.loads(s_resp.read().decode())
-                    s_cids = [c for c in s_data.get("IdentifierList", {}).get("CID", []) if c > 0]
-                    result[ik] = len(s_cids) > 0
-            except urllib.error.HTTPError as e:
-                result[ik] = False if e.code == 404 else None
-            except Exception:
-                result[ik] = None
-            time.sleep(0.2)
+                with urllib.request.urlopen(url, timeout=timeout) as response:
+                    ids = json.loads(response.read())["IdentifierList"]["CID"]
+                if isinstance(ids, list) and ids and all(type(c) is int and c > 0 for c in ids):
+                    result[ik] = True
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    try:
+                        fault = json.loads(exc.read())["Fault"]
+                        detail = str(fault.get("Message", "")).strip().lower()
+                        if fault.get("Code") == "PUGREST.NotFound" and "no cid" in detail:
+                            result[ik] = False
+                    except (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError):
+                        pass
+            except (OSError, HTTPException, KeyError, TypeError, ValueError):
+                continue
 
         return result
 
@@ -205,17 +194,27 @@ class NoveltyVerifier:
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 data = json.loads(resp.read().decode())
-                compounds = data.get("compounds", [])
+                compounds = data.get("compounds")
+                if (not isinstance(compounds, list) or data.get("error")
+                        or (not compounds and data.get("totalItems") not in (None, 0))):
+                    return None, []
                 if compounds:
                     sources = [
-                        s.get("longName", s.get("shortName", "Unknown"))
+                        str(s.get("longName") or s.get("shortName") or "Unknown")
                         for c in compounds for s in c.get("sources", [])
                     ]
                     return True, sources
                 return False, []
-        except urllib.error.HTTPError as e:
-            # UniChem answers 404 for a key it does not hold: that IS a verified absence.
-            return (False, []) if e.code == 404 else (None, [])
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                try:
+                    payload = json.loads(exc.read())
+                    message = str(payload.get("message", "")).lower()
+                    if "compound" in message and ("not found" in message or "no compound" in message):
+                        return False, []
+                except (OSError, HTTPException, ValueError, TypeError, AttributeError):
+                    pass
+            return None, []
         except Exception:
             return None, []
 
@@ -225,7 +224,7 @@ class NoveltyVerifier:
         Queries UniChem 2.0 API concurrently for a list of InChIKeys. Values are the
         tri-state of `check_unichem_single`; unqueryable keys stay None, not False.
         """
-        valid_keys = [k for k in inchikeys if k]
+        valid_keys = list(dict.fromkeys(k for k in inchikeys if k))
         results: Dict[str, Tuple[Optional[bool], List[str]]] = {k: (None, []) for k in inchikeys}
         if not valid_keys:
             return results
@@ -243,6 +242,8 @@ class NoveltyVerifier:
         Computes the maximum Morgan 2048-bit Tanimoto similarity to any compound
         in the 788,000 kinome feature store using bit-packed bitwise operations.
         """
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
         n_cpds = len(smiles_list)
         # NaN, not 0.0: 0.0 is the *most novel* possible value, so an unparseable molecule
         # or a missing fingerprint store must not silently read as maximal novelty.
@@ -256,7 +257,7 @@ class NoveltyVerifier:
         gen = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
         rows, keep = [], []
         for i, s in enumerate(smiles_list):
-            mol = Chem.MolFromSmiles(s) if s else None
+            mol = Chem.MolFromSmiles(s) if isinstance(s, str) and s else None
             if mol is None:
                 continue                      # stays NaN; previously raised inside RDKit
             fp = gen.GetFingerprint(mol)
@@ -308,7 +309,8 @@ class NoveltyVerifier:
                 "in_local_store_skeleton": loc["in_local_skeleton"],
             })
 
-        df = pd.DataFrame(records)
+        df = pd.DataFrame(records, columns=["canonical_smiles", "inchikey", "inchikey14",
+                                            "in_local_store_exact", "in_local_store_skeleton"])
         df["local_store_loaded"] = self.local_store_loaded
 
         # Level 2a: PubChem verification (tri-state: True / False / None=not checked)
@@ -330,10 +332,7 @@ class NoveltyVerifier:
             df["unichem_sources"] = ""
 
         # Level 3: Max kinome Tanimoto similarity (NaN if unavailable/unparseable)
-        df["max_tanimoto_kinome788k"] = [
-            (round(float(x), 3) if np.isfinite(x) else float("nan"))
-            for x in self.compute_max_tanimoto(smiles_list)
-        ]
+        df["max_tanimoto_kinome788k"] = self.compute_max_tanimoto(smiles_list)
 
         # ---- Verdict -------------------------------------------------------------------
         # Novelty must be POSITIVELY established. Every check has to have returned a real
@@ -342,10 +341,11 @@ class NoveltyVerifier:
         tan = df["max_tanimoto_kinome788k"]
         checked = (
             df["inchikey"].notna()
+            & self.fingerprints_loaded
             & df["local_store_loaded"]
             & df["in_pubchem"].notna()
             & df["in_unichem"].notna()
-            & tan.notna()
+            & tan.between(0.0, 1.0)
         )
         clean = (
             (~df["in_local_store_exact"].astype(bool))
@@ -366,9 +366,9 @@ class NoveltyVerifier:
                 hits.append("local_exact")
             if r["in_local_store_skeleton"]:
                 hits.append("local_skeleton")
-            if r["in_pubchem"] is True:
+            if pd.notna(r["in_pubchem"]) and r["in_pubchem"]:
                 hits.append("pubchem")
-            if r["in_unichem"] is True:
+            if pd.notna(r["in_unichem"]) and r["in_unichem"]:
                 hits.append("unichem")
             tan_v = r["max_tanimoto_kinome788k"]
             if np.isfinite(tan_v) and tan_v >= 0.85:
@@ -382,16 +382,16 @@ class NoveltyVerifier:
                     missing.append("smiles_unparseable")
                 if not r["local_store_loaded"]:
                     missing.append("local_store_unavailable")
-                if r["in_pubchem"] is None:
+                if pd.isna(r["in_pubchem"]):
                     missing.append("pubchem_not_verified")
-                if r["in_unichem"] is None:
+                if pd.isna(r["in_unichem"]):
                     missing.append("unichem_not_verified")
                 if not np.isfinite(tan_v):
                     missing.append("similarity_scan_unavailable")
                 return "INCONCLUSIVE: " + ",".join(missing)
-            return "NOVEL"
+            return "ABSENT_FROM_CHECKED_SOURCES"
 
-        df["novelty_reason"] = df.apply(_why, axis=1)
+        df["novelty_reason"] = df.apply(_why, axis=1) if len(df) else pd.Series(dtype=str)
         return df
 
 

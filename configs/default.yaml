@@ -80,7 +80,7 @@ data:
   #
   # kinome_long_v2.parquet was built before this filter and contains 3,372,521 poisoned
   # rows out of 4,796,129 -- do not train on it. With the filter, 1,315,069 rows survive,
-  # which is the ~1.35M that CHANGES_V2.md documents as usable.
+  # which is the ~1.35M that docs/archive/CHANGES_V2.md documents as usable.
   #
   # Readouts whose value IS a concentration, so pAct = 9 - log10(value_nM) is meaningful.
   # Anything else (qualitative flags, single-point percentages, rate constants) needs a
@@ -174,7 +174,8 @@ finetune:
 # ---------------- Stage 4 ----------------
 uq:
   n_members: 10
-  independent_kinome_training: false            # see README: shared theta0 under-estimates epistemic variance -> false for practical deep ensemble fine-tuning
+  independent_kinome_training: false            # one shared trunk per split, independently seeded fine-tunes
+  oof_members: 5
   mc_dropout_T: 50
   alpha: 0.10
   ad_k: 5
@@ -308,7 +309,7 @@ rl:
   # One sub-block per algorithm, read ONLY by that algorithm's trainer, and read from
   # `rl.<algo>`. `rl_min/run_rl.py` REFUSES a key the selected trainer does not read
   # rather than ignoring it: silently unread config keys are this repository's most
-  # recurrent defect class (eight of them in CHANGES_V3.md section 7, `rl.steps` as an
+  # recurrent defect class (eight of them in docs/archive/CHANGES_V3.md section 7, `rl.steps` as an
   # inert argparse literal, and the adme/qed components computed and discarded). The
   # accepted keys are declared in rl_min/algos/__init__.py::EXTRA_CONFIG_KEYS.
   #
@@ -423,9 +424,8 @@ rl_min:
 # ---------------- Stage 2b / 4b: the model zoo and the stacked critic ----------------
 zoo:
   tag: core                   # which shortlist to benchmark (core|probe|slow|control)
-  repeats: 10                 # repeated CV. The exact Wilcoxon floor at 5 folds is
-                              # p >= 0.0625, so 5 fold scores can NEVER reach p < 0.05;
-                              # 10 repeats x 5 folds = 50 scores can.
+  repeats: 10                 # assess split sensitivity; repeated folds are correlated,
+                              # not independent datasets or additional compounds
   inner_metric: rmse          # what the inner folds select hyperparameters on
   incumbent: rf               # every challenger is tested against this ONE model under
                               # Holm correction: 19 comparisons, not 190. The best of 20
@@ -433,24 +433,24 @@ zoo:
                               # of the 20 (Cawley & Talbot, JMLR 11:2079, 2010).
   scaler: robust              # robust | cdf (Chemprop-style empirical-CDF normalisation)
 
+# Legacy settings retained for old result readers. Current selection uses critic.*
+# below and requires complete OOF predictions. Selection cannot guarantee that the
+# chosen predictor beats the best single model on unseen data.
 stack:
-  metric: spearman            # the CV risk the discrete super learner minimises --
-                              # Spearman, because that is what the RL reward's ordering
-                              # consumes.
-  min_coverage: 0.95          # drop a model that predicted fewer than this fraction of rows
-  # The discrete super learner evaluates every combiner AND every individual model as
-  # candidates (Phillips, van der Laan, Lee & Gruber, Int J Epidemiol 2023, step 5), so the
-  # selected predictor can never be worse than the best single model. This project shipped
-  # a combination -- the 10-member deep ensemble -- that was worse than a plain random
-  # forest (Spearman 0.501 vs 0.686) and optimised a generator against it for 6 GPU-hours.
+  metric: spearman
+  min_coverage: 0.95
 
 critic:
-  backend: ensemble           # ensemble | zoo | zoo_stack
+  backend: selected           # ensemble | selected | zoo | zoo_stack
+  selected_models: [rf_fp, extratrees, gp_tanimoto]
+  selection_metric: rmse
+  calibration_fraction: 0.25
+  seed: 42
                               # `zoo`/`zoo_stack` route r_pot and r_sel through
                               # tnk1.zoo.critic instead of the deep ensemble. The scorer
                               # reaches the critic through only predict_members() and
                               # latent(), so this is an adapter, not a rewrite.
-  zoo_model: rf               # backend=zoo: which registered model
+  zoo_model: rf_fp            # backend=zoo: which registered model
   zoo_models: [rf, gp_minmax, lgbm]   # backend=zoo_stack: the member library
   zoo_stacker: nnls
   min_rows: 30                # a panel kinase with fewer exact rows is ABSENT from

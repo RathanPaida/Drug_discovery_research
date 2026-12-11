@@ -2,7 +2,7 @@
 aggregation) and the kinome sample weighting.
 
 Pure numpy/pandas, so this runs in a core-only install -- no torch, no RDKit, no data
-store. Writing these surfaced defects #23 and #24 in PIPELINE_AUDIT.md.
+store. Writing these surfaced defects #23 and #24 in docs/PIPELINE_AUDIT.md.
 """
 import numpy as np
 import pandas as pd

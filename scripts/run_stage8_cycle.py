@@ -1,15 +1,17 @@
 """Stage 8: one DMTA cycle.
   prepare : pool -> hard filter -> dual-model audit -> Pareto top-1500 -> AiZynthFinder -> docking request for Team B
   select  : Team B docking verdicts -> EI/UCB/LCB -> Butina -> stratified 40-compound batch -> contract CSV
-  ingest  : Team B results -> evaluate-before-train -> append (w=3.0) -> retrain + recalibrate + expand AD
+  ingest  : Team B results -> evaluate-before-train -> write the next dataset and splits for separate retraining
 """
-import argparse, pickle, sys
+import argparse, json, sys
 from pathlib import Path
 import numpy as np, pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from tnk1.context import Ctx
+from tnk1.utils.common import sha256_file, write_json_atomic
+from tnk1.utils.validation import flags, require_columns
 from tnk1.active_learning import acquisition as ACQ, batch as B, contract as K, ingest as I
 from tnk1.baselines.features import morgan_count
 
@@ -41,7 +43,7 @@ def collect_unique(sample_fn, n, max_rounds=200):
 
 def pool_from_agent(agent_path, vocab_path, n, device="cuda", seed=0, batch=4096,
                     max_len=128, temperature=1.0):
-    """Sample `n` unique SMILES on-policy from the trained DAP agent.
+    """Sample `n` unique SMILES on-policy from the verified RL agent.
 
     This is the step the chain was missing. `configs/default.yaml` describes `al.pool_size`
     as "candidates drawn from the trained agent", but nothing sampled from `agent.pt`: the
@@ -56,11 +58,12 @@ def pool_from_agent(agent_path, vocab_path, n, device="cuda", seed=0, batch=4096
     torch.manual_seed(seed)
     vocab = Vocabulary.load(vocab_path)
     agent = SmilesRNN.load(agent_path, device=device)
+    agent.check_vocab(vocab)
 
     def draw():
         seqs, _ = agent.sample_with(vocab, batch, max_len=max_len, device=device,
                                     temperature=temperature)
-        return [vocab.decode(r) for r in seqs]
+        return vocab.decode_generated(seqs)
 
     smis = collect_unique(draw, n, max_rounds=max(1, 4 * -(-n // batch)))
     print(f"[stage8] sampled {len(smis)} unique SMILES from {agent_path} "
@@ -167,14 +170,62 @@ def require_pool_size(got, want, allow_small):
     print(f"[stage8] WARNING --allow-small-pool: {msg}")
 
 
+def screen_thresholds(pool, protocol, exploit_min_sel):
+    """Only the computational screen can discard the exploration/control strata."""
+    target = float(protocol["min_predicted_pactivity"])
+    margin = max(float(exploit_min_sel), float(protocol["min_selectivity_margin"]))
+    if not np.isfinite([target, margin, exploit_min_sel]).all():
+        raise ValueError("Invalid campaign thresholds")
+    potency = np.isfinite(pool.mu) & (pool.mu >= target)
+    selective = np.isfinite(pool.mu_sel) & (pool.mu_sel >= margin)
+    return pool[potency & selective].reset_index(drop=True), {
+        "activity_floor": target, "selectivity_floor": margin,
+        "activity_passed": int(potency.sum()), "selectivity_passed": int(selective.sum()),
+        "both_passed": int((potency & selective).sum())}
+
+
+def audit_training_rows(ctx, metadata):
+    keys = set(ctx.dev_keys)
+    if ctx.cfg.get("critic", {}).get("backend", "ensemble") != "ensemble":
+        keys = set(metadata["train_keys"])
+        calibration = set(metadata["calibration_keys"])
+        if (not keys or not calibration or not (keys | calibration) <= ctx.dev_keys
+                or keys & calibration):
+            raise ValueError("Invalid critic training/calibration split")
+    tr = ctx.tnk1_rows(keys, censored=False)
+    if set(tr.scaffold) & set(metadata.get("calibration_scaffolds", [])):
+        raise ValueError("Audit would use reserved calibration scaffolds")
+    return tr
+
+
+def select_docked(pool, decisions):
+    """The docking request contains one decision per candidate SMILES."""
+    require_columns(decisions, ["smiles", "docking_ok"])
+    if pool.empty or decisions.empty:
+        raise ValueError("No candidates or docking decisions")
+    for table in (pool, decisions):
+        if table.smiles.isna().any() or table.smiles.astype(str).str.strip().eq("").any() or not table.smiles.is_unique:
+            raise ValueError("Missing or duplicate docking structure")
+    if set(decisions.smiles) != set(pool.smiles):
+        raise ValueError("Docking decisions do not cover this exact candidate pool")
+    if "docking_success" in decisions:
+        if (flags(decisions.docking_ok) & ~flags(decisions.docking_success)).any():
+            raise ValueError("A failed docking trial was marked accepted")
+    passed = decisions.loc[flags(decisions.docking_ok), "smiles"]
+    selected = pool.loc[pool.smiles.isin(passed)].copy()
+    if selected.empty:
+        raise ValueError("No passing docking decisions")
+    return selected
+
+
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("cmd"); ap.add_argument("--cycle", type=int, required=True)
+    ap = argparse.ArgumentParser(); ap.add_argument("cmd", choices=("prepare", "select", "ingest")); ap.add_argument("--cycle", type=int, required=True)
     ap.add_argument("--rl-csv", nargs="*"); ap.add_argument("--docking", default=None); ap.add_argument("--results", default=None)
     # The pool. `--agent` is the scientifically correct source: al.pool_size molecules
     # sampled on-policy from the trained generator. `--rl-csv` alone is the top-100 replay
     # buffer and is now rejected unless --allow-small-pool says so out loud.
     ap.add_argument("--agent", default=None, help="trained agent.pt to sample the pool from "
-                    "(default: <runs>/rl_min/agent.pt when it exists)")
+                    "(default follows rl.strategy in the selected config)")
     ap.add_argument("--vocab", default=None, help="vocabulary for --agent "
                     "(default: <processed>/rl_min/vocab.txt)")
     ap.add_argument("--sample-batch", type=int, default=4096, help="agent samples per draw")
@@ -193,41 +244,63 @@ def main():
     # AiZynthFinder needs ~1 GB of model files that are not in this repository.
     ap.add_argument("--skip-retro", action="store_true",
                     help="bypass the AiZynthFinder synthesisability screen")
+    ap.add_argument("--screen-protocol", type=Path, help="Computational campaign only, without lab batch selection")
     ap.add_argument("--config", default=None)       # None -> tnk1.utils.paths.default_config()
-    ap.add_argument("--version", default="v1")
+    ap.add_argument("--version", default="v3")
     ap.add_argument("--device", default="cuda")
     a = ap.parse_args()
+    if a.cycle < 1:
+        ap.error("--cycle must be positive")
+    protocol = None
+    if a.screen_protocol:
+        if a.cmd != "prepare" or a.skip_retro:
+            ap.error("--screen-protocol requires prepare with route screening")
+        import yaml
+        from tnk1.docking.validation import validate_protocol
+        protocol = yaml.safe_load(a.screen_protocol.read_text())
+        validate_protocol(protocol)
+    if a.cmd == "select" and not a.docking:
+        ap.error("select requires --docking with the completed docking request")
+    if a.cmd == "ingest" and not a.results:
+        ap.error("ingest requires --results")
     C = Ctx(a.config, a.version, a.device); cfg, al = C.cfg, C.cfg["al"]
     from tnk1.utils.paths import repo_root
     if a.aizynth_config is None:
         a.aizynth_config = str(repo_root() / "configs" / "aizynth.yml")
     cyc = C.runs / f"cycle_{a.cycle:02d}"; cyc.mkdir(parents=True, exist_ok=True)
 
-    def load_stack():
-        import torch
-        from tnk1.uq.ensemble import Ensemble
-        from tnk1.rl.scorer import Scorer
-        from tnk1.zoo.deployment import load_predictor
-        ens = load_predictor(C)
-        cal, ad = pickle.load(open(C.proc / ("selected_calibrator.pkl" if cfg.get("critic", {}).get("backend") == "selected" else "calibrator.pkl"), "rb")), pickle.load(open(C.proc / ("selected_ad.pkl" if cfg.get("critic", {}).get("backend") == "selected" else "ad.pkl"), "rb"))
-        bundles = torch.load(C.proc / "admet_bundles.pt", weights_only=False)
-        return ens, cal, ad, Scorer(cfg, ens, cal, ad, lambda s, e: (e.latent(s), morgan_count(s)), bundles, C.desc_scaler(), a.device)
+    from tnk1.rl.scorer import Scorer
+    from tnk1.zoo.deployment import load_scoring_stack
 
     if a.cmd == "prepare":
-        from tnk1.data.standardize import standardize_smiles
+        if any((cyc / name).exists() for name in ("contract_to_team_b.csv", "contract_manifest.json", "results.csv")):
+            raise FileExistsError("This cycle already has a contract or returns. Prepare a new cycle.")
         from tnk1.baselines.models import TanimotoGP
         from tnk1.active_learning.retro import retro_screen
-        ens, cal, ad, scorer = load_stack()
+        from rl_min.artifacts import scoring_identity
+        scoring_inputs = scoring_identity(C)
         want = int(al["pool_size"])
         seed = a.cycle if a.sample_seed is None else a.sample_seed
-        agent_p = Path(a.agent) if a.agent else C.runs / "rl_min" / "agent.pt"
+        strategy = cfg["rl"].get("strategy", "dap")
+        default_dir = "rl_min" if strategy == "dap" else f"rl_{strategy}"
+        agent_p = Path(a.agent) if a.agent else C.runs / default_dir / "agent.pt"
         vocab_p = Path(a.vocab) if a.vocab else C.proc / "rl_min" / "vocab.txt"
+        if want < 1 or a.sample_batch < 1:
+            raise ValueError("Pool and sampling batch sizes must be positive")
+        agent_meta = None
         if a.agent or (agent_p.exists() and vocab_p.exists()):
             if not agent_p.exists(): raise SystemExit(f"[stage8] --agent {agent_p} does not exist")
             if not vocab_p.exists(): raise SystemExit(f"[stage8] --vocab {vocab_p} does not exist")
+            from rl_min.artifacts import checked_agent
+            agent_meta = checked_agent(agent_p, vocab_p, C)
+            sampling = agent_meta["dap_config"]
+            cfg["rl"].update({k: agent_meta["calibration"][k] for k in ("pot_c", "sel_c")})
             pool = pool_from_agent(agent_p, vocab_p, want, device=a.device, seed=seed,
-                                   batch=a.sample_batch)
+                                   batch=a.sample_batch, max_len=sampling["max_len"],
+                                   temperature=sampling["temperature"])
         else:
+            if cfg["rl"].get("calibrate_at_runtime", False):
+                raise SystemExit("Calibrated scoring requires a verified --agent and its metadata")
             if not a.rl_csv:
                 raise SystemExit(f"[stage8] no pool source: {agent_p} is absent and no "
                                  f"--rl-csv was given")
@@ -236,6 +309,7 @@ def main():
                   f"not a sample from the generator's current distribution.")
             pool = pool_from_reinvent(a.rl_csv).sample(frac=1.0, random_state=seed)
         require_pool_size(len(pool), want, a.allow_small_pool)
+        scorer = Scorer.from_context(C)
         pool_realised = len(pool)
         pool = pool.iloc[:want]
         # DURABLE FUNNEL RECORD, next to the candidates it describes.
@@ -252,39 +326,51 @@ def main():
         # globbed cycle_* dirs and `break`ed on the first one holding a CSV, which sorts to
         # cycle_02 (header only), so it printed `cycle_candidates = 0` for all eight
         # objectives regardless of what they produced.
-        import json as _json
-        F = {"cycle": a.cycle, "version": a.version, "agent": str(agent_p),
+        F = {"cycle": a.cycle, "version": a.version, "dataset": C.sha, "agent": str(agent_p) if agent_meta else None,
+             "scoring_identity": scoring_inputs, "selection_config": al,
+             "agent_sha256": agent_meta["agent_sha256"] if agent_meta else None,
+             "algo": agent_meta["algo"] if agent_meta else None,
+             "critic": cfg.get("critic", {}).get("backend", "ensemble"),
              "rl_csv": a.rl_csv, "sample_seed": seed, "pool_want": want,
              "pool_realised": pool_realised,
              "allow_small_pool": bool(a.allow_small_pool),
              "audit_tol": float(al["audit_tol"]), "pareto_keep": int(al["pareto_keep"]),
+             "screen_protocol_sha256": sha256_file(a.screen_protocol) if protocol else None,
              "skip_retro": bool(a.skip_retro)}
 
         def _funnel(**kw):
             F.update(kw)
-            (cyc / "funnel.json").write_text(_json.dumps(F, indent=2, default=str))
+            if "final" in kw:
+                F["pool_sha256"] = sha256_file(cyc / "candidates_pre_docking.csv")
+            write_json_atomic(cyc / "funnel.json", F)
 
         _funnel()
         # FUNNEL COUNTS. Every step below throws molecules away, and until now none of
         # them said how many. A stage that ran for four hours and produced nothing was
         # indistinguishable, from the log, from a stage that was still working -- the
         # only output between "sampled" and the end was silence. Each survivor count is
-        # printed as it happens.
+        # printed as each stage completes.
         std = _standardize_pool(list(pool), jobs=a.std_jobs); rows = [r for r in std if r]
         print(f"[stage8] funnel: {len(pool):,} sampled -> {len(rows):,} standardized "
               f"({len(pool) - len(rows):,} unparseable or outside the med-chem filter)",
               flush=True)
-        P = pd.DataFrame(rows).drop_duplicates("inchikey_block1")
+        P = (pd.DataFrame(rows).drop_duplicates("inchikey_block1") if rows else
+             pd.DataFrame(columns=["smiles", "inchikey_block1"]))
         print(f"[stage8] funnel: {len(P):,} unique by InChIKey block", flush=True)
         _funnel(standardized=len(rows), unique_by_inchikey=len(P))
         P = P[~P.inchikey_block1.isin(set(C.df.inchikey_block1))].reset_index(drop=True)      # vs ChEMBL + in-house
         print(f"[stage8] funnel: {len(P):,} novel vs ChEMBL + in-house", flush=True)
         _funnel(novel_vs_measured=len(P))
-        import json
-        centres = C.runs / "reward_centres.json"
-        if centres.exists():
-            cfg["rl"].update(json.loads(centres.read_text()))
+        if P.empty:
+            P.to_csv(cyc / "candidates_pre_docking.csv", index=False)
+            P[["smiles"]].assign(docking_ok="").to_csv(cyc / "docking_request.csv", index=False)
+            _funnel(final=0, stopped_at="novel_vs_measured")
+            print("No standardized molecules survived the measured-compound exclusion")
+            return
         sc = scorer.score(list(P.smiles), advance=False); P = P.assign(**{k: v for k, v in sc.items() if k != "beta"})
+        P['selectivity_qualified'] = P.scorable & np.isfinite(P.mu_sel) & (P.mu_sel >= al['exploit_min_sel'])
+        _funnel(selectivity_threshold=float(al['exploit_min_sel']),
+                selectivity_qualified=int(P.selectivity_qualified.sum()))
         from tnk1.rl.reward import tpp_select
         tpp_mask, tpp_report = tpp_select(P, cfg.get("tpp"))
         if tpp_report["skipped"]: raise ValueError(f"Missing TPP endpoints: {tpp_report['skipped']}")
@@ -292,34 +378,29 @@ def main():
         print(f"[stage8] funnel: {len(P):,} passed the hard gate (R > 0 and TPP)",
               flush=True)
         _funnel(hard_gate=len(P))
+        stop = "hard_gate"
+        if protocol and not P.empty:
+            P, diagnostics = screen_thresholds(P, protocol, al["exploit_min_sel"])
+            _funnel(absolute_screen=diagnostics)
+            stop = "absolute_screen"
         if P.empty:
             P.to_csv(cyc / "candidates_pre_docking.csv", index=False)
             P[["smiles"]].assign(docking_ok="").to_csv(cyc / "docking_request.csv", index=False)
-            _funnel(final=0, stopped_at="hard_gate")
+            _funnel(final=0, stopped_at=stop)
             print("No candidate passed strict profile filters")
             return
-        # cross-architecture audit: D-MPNN ensemble vs Tanimoto GP
-        tr = C.tnk1_rows(C.dev_keys, censored=False)
+        # Shared training data and possibly a shared model family. Agreement is diagnostic.
+        tr = audit_training_rows(C, scorer.training_metadata)
         gp = TanimotoGP(device=a.device).fit(morgan_count(tr.smiles), tr.pact.values)
-        print(f"[stage8] cross-architecture audit: scoring {len(P):,} candidates with "
+        print(f"[stage8] GP agreement check: scoring {len(P):,} candidates with "
               f"the Tanimoto GP", flush=True)
         # Batched inside TanimotoGP.predict: an ExactGP builds the full joint posterior
         # over whatever it is given, so one pass over ~117k candidates asked for a
         # 117,000^2 covariance block and died with "Tried to allocate 51.29 GiB".
         P["mu_gp"] = gp.predict(morgan_count(P.smiles))
-        # THE OPTIMISM STATISTIC, recorded before the gate throws the evidence away.
-        #
-        # |mu - mu_gp| <= audit_tol is a pass/fail test, and pass/fail is not what the two
-        # models disagreeing tells you. On the 2026-11-29 campaign the two objectives that
-        # LEARNED (augmem, ahc) put the deep ensemble above the independent GP on 98.7% and
-        # 99.5% of their survivors, median +0.79 and +0.82 log units, with reward
-        # correlated to the size of that excess (Pearson +0.62 / +0.32) and the top 40 by
-        # reward sitting at a median gap of 0.90 against a tolerance of 1.0. The three that
-        # did NOT learn were symmetric (32-52% above, correlation ~0), which is what rules
-        # out a global calibration offset between the two models and leaves "the agent
-        # found where the critic is wrong, upward". None of it was recoverable afterwards,
-        # because only the survivors are written out and the gate is one-sided in effect
-        # but two-sided in form.
+        # Record disagreement before filtering. Its direction alone cannot identify the error.
+        if not np.isfinite(P.mu_gp.to_numpy()).all():
+            raise ValueError("Nonfinite GP predictions in the candidate audit")
         _signed = (P.mu - P.mu_gp)
         _gap = _signed.abs()
         _audit = {
@@ -327,19 +408,21 @@ def main():
             # funnel.json can only report the survivors, and the two populations differ by
             # exactly the thing the gate removed, so each record says which it is.
             "computed_over": "all audited molecules (pre-gate)",
+            "interpretation": "Shared-data GP agreement, possibly a member of the critic library",
+            "training_rows": int(len(tr)),
             "audited": int(len(P)),
-            "frac_ensemble_above_gp": round(float((_signed > 0).mean()), 4),
+            "frac_critic_above_gp": round(float((_signed > 0).mean()), 4),
             "signed_gap_median": round(float(_signed.median()), 4),
             "gap_median": round(float(_gap.median()), 4),
             "gap_p90": round(float(_gap.quantile(0.9)), 4),
             "reward_gap_pearson": (round(float(P.R.corr(_gap)), 4)
-                                   if len(P) > 2 and P.R.std() > 0 else None),
+                                   if len(P) > 2 and P.R.std() > 0 and _gap.std() > 0 else None),
         }
         P = P[_gap <= al["audit_tol"]].reset_index(drop=True)
         print(f"[stage8] funnel: {len(P):,} agreed with the GP within "
               f"{al['audit_tol']} log units", flush=True)
-        print(f"[stage8] optimism: ensemble above GP on "
-              f"{_audit['frac_ensemble_above_gp']:.1%} of audited molecules, median "
+        print(f"[stage8] prediction gap: critic above GP on "
+              f"{_audit['frac_critic_above_gp']:.1%} of audited molecules, median "
               f"{_audit['signed_gap_median']:+.3f} log units, reward-vs-gap Pearson "
               f"{_audit['reward_gap_pearson']}", flush=True)
         _funnel(audit=_audit, audit_passed=len(P),
@@ -349,27 +432,49 @@ def main():
             P.to_csv(cyc / "candidates_pre_docking.csv", index=False)
             P[["smiles"]].assign(docking_ok="").to_csv(cyc / "docking_request.csv", index=False)
             _funnel(final=0, stopped_at="audit")
-            print("No candidate passed independent-model agreement")
+            print("No candidate passed the GP agreement threshold")
             return
         objs = np.c_[P.mu - P.sigma_epi, P.mu_sel - P.sigma_sel, P.adme, P.ad, P.sa, P.safety]
         P = P.iloc[ACQ.top_by_pareto(objs, al["pareto_keep"], P.R.values)].reset_index(drop=True)
+        _funnel(pareto_kept=len(P), hit_pareto_cap=bool(len(P) >= int(al["pareto_keep"])))
+        if not np.isfinite(scorer.ad.d_thr_fp):
+            raise ValueError("Invalid fingerprint applicability threshold")
+        P["in_domain"] = (P.d_lat <= scorer.ad.d_thr_lat) & (P.d_fp <= scorer.ad.d_thr_fp)
+        P["pactivity_lower"], P["pactivity_upper"] = scorer.cal.interval(
+            P.mu.to_numpy(), np.hypot(P.sigma_epi.to_numpy(), P.sigma_ale.to_numpy()))
+        _funnel(pareto_in_domain=int(P.in_domain.sum()), interval_alpha=float(scorer.cal.alpha))
         if a.skip_retro:
-            print(f"[stage8] --skip-retro: keeping all {len(P)} candidates WITHOUT a "
-                  f"synthesisability screen. Downstream rows carry retro_ok=True by "
-                  f"assertion, not by evidence -- do not report them as synthesisable.")
-            P = P.assign(retro_ok=True, state_score=float("nan"), n_steps=-1)
+            print(f"[stage8] {len(P)} candidates have no route verification (--skip-retro).")
+            P = P.assign(retro_ok=False, route_method="unchecked", state_score=float("nan"), n_steps=-1)
         else:
             rs = retro_screen(list(P.smiles), a.aizynth_config, al["retro_max_steps"], al["retro_min_state_score"])
-            P = P.merge(rs[["smiles", "retro_ok", "state_score", "n_steps", "routes_json", "route_method", "stock_name"]], on="smiles"); P = P[P.retro_ok]
+            P = P.merge(rs[["smiles", "retro_ok", "state_score", "n_steps", "routes_json", "route_method", "stock_name"]], on="smiles", how="left", validate="one_to_one")
+            P = P[flags(P.retro_ok)]
         P.to_csv(cyc / "candidates_pre_docking.csv", index=False)
         P[["smiles"]].assign(docking_ok="").to_csv(cyc / "docking_request.csv", index=False)
-        _funnel(final=len(P), hit_pareto_cap=bool(len(P) >= int(al["pareto_keep"])),
-                stopped_at=None)
-        print(f"{len(P)} retro-feasible candidates -> send {cyc/'docking_request.csv'} to Team B (docking: hinge H-bond, no clash)")
+        _funnel(final=len(P), stopped_at=None)
+        label = "unscreened" if a.skip_retro else "route-screened"
+        print(f"{len(P)} {label} candidates -> {cyc/'docking_request.csv'}")
 
     elif a.cmd == "select":
-        ens, cal, ad, _ = load_stack(); P = pd.read_csv(cyc / "candidates_pre_docking.csv")
-        dk = pd.read_csv(a.docking); P = P.merge(dk[["smiles", "docking_ok"]], on="smiles"); P = P[P.docking_ok.astype(str).str.lower().isin(["1", "true", "yes", "y"])].copy()
+        from rl_min.artifacts import scoring_identity
+        pool_path = cyc / "candidates_pre_docking.csv"
+        funnel = json.loads((cyc / "funnel.json").read_text())
+        if (funnel.get("pool_sha256") != sha256_file(pool_path) or funnel.get("dataset") != C.sha
+                or funnel.get("version") != a.version or funnel.get("cycle") != a.cycle
+                or funnel.get("scoring_identity") != scoring_identity(C)
+                or funnel.get("selection_config") != al):
+            raise ValueError("Stale pool, changed scoring inputs or incomplete cycle. Repeat prepare.")
+        if funnel.get("screen_protocol_sha256"):
+            raise ValueError("Screening-only pools lack exploration and control strata. Prepare a separate cycle.")
+        if funnel.get("allow_small_pool") or getattr(C, "subsampled", False):
+            raise ValueError("Diagnostic pools cannot issue a contract")
+        if funnel.get("skip_retro"):
+            raise ValueError("Diagnostic pools have no route verification and cannot issue a contract")
+        P = select_docked(pd.read_csv(pool_path), pd.read_csv(a.docking))
+        if not flags(P.retro_ok).all() or not P.route_method.eq("aizynthfinder").all():
+            raise ValueError("Missing route screen for selected compounds")
+        _, cal, _ = load_scoring_stack(C)
         ytr = C.tnk1_rows(C.dev_keys, censored=False); ybest = float(ytr.pact.max())
         P["ei"] = ACQ.expected_improvement(P.mu.values, P.sigma_epi.values, ybest, al["ei_xi"])
         P["ucb"] = ACQ.ucb(P.mu.values, P.sigma_epi.values, al["ucb_kappa"]); P["lcb"] = ACQ.lcb(P.mu.values, P.sigma_epi.values, al["exploit_lcb_k"])
@@ -388,20 +493,62 @@ def main():
                              seed=a.cycle,
                              exploit_min_sel=al["exploit_min_sel"],
                              explore_min_mu=al["explore_min_mu"])
+        if sel.empty:
+            raise ValueError("No eligible compounds for the contract")
+        if len(sel) < sum(al["batch"].values()):
+            print(f"Warning: only {len(sel)} eligible compounds. Requested quotas were not filled.")
         from rdkit import Chem
         ct = K.build_contract(sel, a.cycle, cal, lambda s: Chem.MolToInchiKey(Chem.MolFromSmiles(s)))
-        ct.to_csv(cyc / "contract_to_team_b.csv", index=False); print(ct.batch_slice.value_counts().to_dict(), "->", cyc / "contract_to_team_b.csv")
-
+        if not ct.inchikey.str[:14].eq(sel.inchikey_block1.reset_index(drop=True)).all():
+            raise ValueError("Candidate identity changed before contract generation")
+        contract_path = cyc / "contract_to_team_b.csv"
+        if contract_path.exists() or (cyc / "contract_manifest.json").exists():
+            raise FileExistsError("A frozen contract exists. Select a new cycle for a new contract.")
+        ct.to_csv(contract_path, index=False, mode="x")
+        write_json_atomic(cyc / "contract_manifest.json",
+                          dict(sha256=sha256_file(contract_path), dataset=C.sha, version=a.version,
+                               pool=funnel["pool_sha256"], docking=sha256_file(a.docking),
+                               selection_config=al, control_sampling="random_before_ranking",
+                               censor_tau=cfg["data"]["censor_tau"]))
+        print(ct.batch_slice.value_counts().to_dict(), "->", contract_path)
     elif a.cmd == "ingest":
+        from tnk1.data.splits import build_tnk1_splits
         from tnk1.utils.common import save_locked
-        res = pd.read_csv(a.results); _, cal, ad, _ = load_stack()
-        rep = I.evaluate_prospective(res, cal); print(rep); pd.Series({k: v for k, v in rep.items() if k != "by_slice"}).to_csv(cyc / "prospective_metrics.csv")
-        new = I.to_training_rows(res, cfg["finetune"]["inhouse_weight"], C.tnk1, cfg["data"]["censor_tau"])
+        if getattr(C, "subsampled", False):
+            raise ValueError("Cannot append measurements to a subsampled dataset")
+        if not (cyc / "contract_manifest.json").is_file():
+            raise ValueError("A frozen contract manifest is required before appending to the dataset")
+        tau = cfg["data"]["censor_tau"]
+        res = I.attach_contract(pd.read_csv(a.results), cyc, a.cycle, C.sha, censor_tau=tau)
+        if res.empty:
+            raise ValueError("No returned measurements")
+        rep = I.evaluate_prospective(res, censor_tau=tau)
+        new = I.to_training_rows(res, cfg["finetune"]["inhouse_weight"], C.tnk1, tau)
+        I.save_cycle_returns(a.results, cyc)
+        print(rep)
+        pd.Series({k: v for k, v in rep.items() if k != "by_slice"}).to_csv(cyc / "prospective_metrics.csv")
+        pd.DataFrame.from_dict(rep["by_slice"], orient="index").to_csv(cyc / "prospective_by_slice.csv")
+        held_scaffolds = set(C.tnk1_rows(C.test_keys).scaffold)
+        excluded = new.scaffold.isin(held_scaffolds) | new.inchikey_block1.isin(C.df.inchikey_block1)
+        if excluded.any():
+            print(f"Excluded {int(excluded.sum())} known or holdout-scaffold returns from training")
+        new = new.loc[~excluded]
+        if new.empty:
+            print("No eligible rows to append")
+            return
+        if new.inchikey_block1.duplicated().any():
+            raise ValueError("Repeated connectivity keys in the new batch")
         merged = pd.concat([C.df, new], ignore_index=True)
-        save_locked(merged, C.proc / f"kinome_long_{a.version}_c{a.cycle:02d}.parquet")
-        print("dataset extended -> re-run: stage3 (kinome refresh optional), stage4 train/oof/calibrate with --version", f"{a.version}_c{a.cycle:02d}")
-        # conformal quantile / AD refresh happen in `run_stage4_uq.py calibrate` after the ensemble is retrained (Stage 3.5 L2-SP)
-
+        version = f"{a.version}_c{a.cycle:02d}"
+        split_path = C.proc / f"splits_{version}.json"
+        if split_path.exists():
+            raise FileExistsError(f"Frozen split already exists: {split_path}")
+        sc = cfg["splits"]
+        split = build_tnk1_splits(merged, C.tnk1, sc["tnk1_test_frac"], sc["n_outer"],
+                                  sc["n_inner"], sc["seed"], frozen_test_keys=C.test_keys)
+        split["dataset_sha256"] = save_locked(merged, C.proc / f"kinome_long_{version}.parquet")
+        write_json_atomic(split_path, split)
+        print(f"Extended dataset and frozen splits saved for --version {version}")
 
 if __name__ == "__main__":
     main()

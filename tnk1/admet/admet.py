@@ -36,21 +36,35 @@ def load_tdc(group, name, seed=42):
             df = pd.read_parquet(local_p)
             sub = df[["canonical_smiles", col]].dropna().rename(columns={"canonical_smiles": "Drug", col: "Y"})
             sub = sub[sub["Drug"].map(lambda s: Chem.MolFromSmiles(s) is not None)].reset_index(drop=True)
-            sub = sub.sample(frac=1.0, random_state=seed).reset_index(drop=True)
-            n = len(sub)
-            n_tr = int(0.80 * n); n_va = int(0.10 * n)
-            return sub.iloc[:n_tr], sub.iloc[n_tr:n_tr+n_va], sub.iloc[n_tr+n_va:]
+            return scaffold_split(sub, seed)
     from tdc.single_pred import ADME, Tox
     d = (ADME if group == "ADME" else Tox)(name=name)
     s = d.get_split(method="scaffold", seed=seed)
     return s["train"], s["valid"], s["test"]
 
 
+def scaffold_split(df, seed=42):
+    """Keep every scaffold (including acyclic structures) in exactly one partition."""
+    from rdkit import Chem
+    from rdkit.Chem.Scaffolds import MurckoScaffold
+    from ..data.splits import balanced_group_folds
+    groups = np.array([MurckoScaffold.MurckoScaffoldSmiles(mol=Chem.MolFromSmiles(s))
+                       for s in df.Drug])
+    if len(np.unique(groups)) < 3:
+        raise ValueError('ADMET scaffold splitting needs at least three distinct scaffolds')
+    fold = balanced_group_folds(groups, min(10, len(np.unique(groups))), seed)
+    return tuple(df.loc[mask].reset_index(drop=True) for mask in
+                 (fold >= 2, fold == 1, fold == 0))
+
+
 def train_endpoint(cfg, endpoint, desc_scaler, device="cuda", seeds=(0, 1, 2, 3, 4), epochs=12):
-    from ..baselines.features import rdkit_descriptors
+    from ..baselines.features import rdkit_descriptors, DescriptorScaler
     spec = cfg["admet"]["endpoints"][endpoint]; group, name = spec["tdc"]; task = spec["task"]
     tr, va, te = load_tdc(group, name)
-    prep = lambda df: ([mol_to_graph(s) for s in df.Drug], desc_scaler.transform(rdkit_descriptors(list(df.Drug))), df.Y.values.astype(np.float32))
+    # Endpoint-specific preprocessing must not use its held-out structures.
+    n_desc = cfg['model']['n_desc']
+    desc_scaler = DescriptorScaler().fit(rdkit_descriptors(list(tr.Drug), n_desc))
+    prep = lambda df: ([mol_to_graph(s) for s in df.Drug], desc_scaler.transform(rdkit_descriptors(list(df.Drug), n_desc)), df.Y.values.astype(np.float32))
     (gtr, dtr, ytr), (gva, dva, yva) = prep(tr), prep(va)
     mu_, sd_ = (ytr.mean(), ytr.std() + 1e-6) if task == "reg" else (0.0, 1.0)
     members = []
@@ -69,16 +83,33 @@ def train_endpoint(cfg, endpoint, desc_scaler, device="cuda", seeds=(0, 1, 2, 3,
                 v = float(lossf(p, torch.tensor((yva - mu_) / sd_, device=device)))
             if v < best: best, bs = v, {k: x.clone() for k, x in net.state_dict().items()}
         net.load_state_dict(bs); members.append(net.eval())
-    return {"members": members, "task": task, "mu": mu_, "sd": sd_}
+    bundle = {"members": members, "task": task, "mu": mu_, "sd": sd_,
+            "desc_scaler": desc_scaler, 'n_desc': n_desc, 'split_method': 'scaffold',
+            'split_smiles': {'train': list(tr.Drug), 'valid': list(va.Drug), 'test': list(te.Drug)}}
+    # Evaluate once after model selection; test labels never affect fitting.
+    pred, _ = predict_endpoint(bundle, list(te.Drug), desc_scaler, device)
+    y_test = te.Y.values.astype(float)
+    if task == 'reg':
+        from ..uq.metrics import full_report
+        bundle['heldout_metrics'] = full_report(y_test, pred)
+    else:
+        from sklearn.metrics import roc_auc_score, brier_score_loss
+        bundle['heldout_metrics'] = {'n': len(te), 'brier': float(brier_score_loss(y_test, pred)),
+            'roc_auc': float(roc_auc_score(y_test, pred)) if len(np.unique(y_test)) == 2 else None}
+    return bundle
 
 
 @torch.no_grad()
 def predict_endpoint(bundle, smiles, desc_scaler, device="cuda", chunk_size=512):
     from ..baselines.features import rdkit_descriptors
-    members = [m.to(device) for m in bundle["members"]]
+    desc_scaler = bundle.get('desc_scaler', desc_scaler)
+    if desc_scaler is None:
+        raise ValueError('ADMET model has no fitted descriptor scaler')
+    n_desc = bundle.get('n_desc', len(desc_scaler.med))
+    members = [m.to(device).eval() for m in bundle["members"]]
     if len(smiles) <= chunk_size:
         b = to_torch(collate_graphs([mol_to_graph(s) for s in smiles]), device)
-        d = torch.tensor(desc_scaler.transform(rdkit_descriptors(smiles)), dtype=torch.float32, device=device)
+        d = torch.tensor(desc_scaler.transform(rdkit_descriptors(smiles, n_desc)), dtype=torch.float32, device=device)
         outs = np.stack([m(b, d).cpu().numpy() for m in members])
         if bundle["task"] == "cls": outs = 1 / (1 + np.exp(-outs))
         else: outs = outs * bundle["sd"] + bundle["mu"]
@@ -88,7 +119,7 @@ def predict_endpoint(bundle, smiles, desc_scaler, device="cuda", chunk_size=512)
     for i in range(0, len(smiles), chunk_size):
         chunk = smiles[i:i + chunk_size]
         b = to_torch(collate_graphs([mol_to_graph(s) for s in chunk]), device)
-        d = torch.tensor(desc_scaler.transform(rdkit_descriptors(chunk)), dtype=torch.float32, device=device)
+        d = torch.tensor(desc_scaler.transform(rdkit_descriptors(chunk, n_desc)), dtype=torch.float32, device=device)
         outs = np.stack([m(b, d).cpu().numpy() for m in members])
         if bundle["task"] == "cls": outs = 1 / (1 + np.exp(-outs))
         else: outs = outs * bundle["sd"] + bundle["mu"]

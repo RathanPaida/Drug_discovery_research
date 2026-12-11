@@ -20,7 +20,7 @@ deliberately using that backend.
 The base SMILES RNN that `scripts/run_stage6_prior.py` transfer-learns from; it defaults
 to `--base-prior priors/reinvent.prior`.
 
-Obtain it from the REINVENT 4 release you pinned in `envs/tnk1-reinvent.yml`:
+Obtain it from the REINVENT 4 release you pinned in `configs/environments/tnk1-reinvent.yml`:
 
 ```bash
 git clone https://github.com/MolecularAI/REINVENT4.git

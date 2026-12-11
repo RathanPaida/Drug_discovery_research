@@ -1,6 +1,6 @@
 """Stage 6/7 glue for REINVENT 4: kinase-prior data prep, TOML generation, prior QC.
 NOTE: TOML keys follow REINVENT 4 (v4.x) conventions; diff against `reinvent --help` / the example configs of the
-exact release pinned in envs/tnk1-reinvent.yml before the first run."""
+exact release pinned in configs/environments/tnk1-reinvent.yml before the first run."""
 from __future__ import annotations
 from pathlib import Path
 import numpy as np, pandas as pd

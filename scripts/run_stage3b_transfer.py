@@ -47,9 +47,9 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tnk1.evaluation.stats import corrected_resampled_ttest, holm  # noqa: E402
+from tnk1.evaluation.stats import adjust_comparisons, corrected_resampled_ttest  # noqa: E402
 from tnk1.transfer import task_selection as TS  # noqa: E402
-from tnk1.utils.common import load_config, read_table, seed_everything, verify_locked  # noqa: E402
+from tnk1.utils.common import seed_everything  # noqa: E402
 
 
 # The array-job order. Fixed here so `--index N` is reproducible and reviewable in the
@@ -66,7 +66,7 @@ def run_task_selection(cfg, df, tnk1, out_stem, min_overlap=10) -> dict:
     weights = TS.task_weights_from_correlation(corr)
     rows = [{"uniprot_id": u, "rho": c["rho"], "p": c["p"], "n_overlap": c["n_overlap"],
              "weight": weights[u]} for u, c in corr.items()]
-    T = pd.DataFrame(rows).sort_values("rho", ascending=False)
+    T = pd.DataFrame(rows, columns=["uniprot_id", "rho", "p", "n_overlap", "weight"]).sort_values("rho", ascending=False)
     T.to_csv(f"{out_stem}_task_selection.csv", index=False)
 
     judged = len(corr)
@@ -83,14 +83,8 @@ def run_task_selection(cfg, df, tnk1, out_stem, min_overlap=10) -> dict:
         print(f"\n[transfer] top 15 donors by SAR correlation:")
         print(T.head(15).round(3).to_string(index=False))
         if anti:
-            print(f"\n[transfer] anti-correlated donors (rho <= -0.30) -- these are being "
-                  f"trained on now:")
+            print("[transfer] Negative correlations are exploratory. Measure transfer by validation.")
             print(T[T.rho <= -0.3].round(3).to_string(index=False))
-            print("[transfer] A donor whose SAR runs OPPOSITE to the target's is worse "
-                  "than useless:\n"
-                  "           the trunk is asked to fit both directions at once. "
-                  "`task_weights_from_correlation`\n"
-                  "           clamps these to zero; the current pipeline does not.")
     return {"n_donors": n_donors, "n_judged": judged, "n_positive": pos,
             "n_strong": strong, "n_anticorrelated": anti, "min_overlap": min_overlap,
             "top_donors": T.head(25).to_dict(orient="records"),
@@ -127,18 +121,21 @@ def main(argv=None) -> int:
             print(f"  {i:2}  {n:16} {describe().get(n, '')}")
         return 0
 
-    cfg = load_config(a.config)
-    proc, runs = Path(cfg["paths"]["processed"]), Path(cfg["paths"]["runs"])
-    runs.mkdir(parents=True, exist_ok=True)
-    stem = Path(a.out) if a.out else runs / "stage3b_transfer"
-
-    tbl = proc / f"kinome_long_{a.version}.parquet"
-    sha = verify_locked(tbl)
-    df = read_table(tbl)
-    tnk1 = cfg["targets"]["tnk1"]
-
-    # ---- experiment C -----------------------------------------------------------------
-    sel = run_task_selection(cfg, df, tnk1, str(stem), a.min_overlap)
+    if a.index is not None and a.strategies is not None:
+        ap.error("Choose either --index or --strategies")
+    if a.min_overlap < 2:
+        ap.error("--min-overlap must be at least 2")
+    from tnk1.context import Ctx
+    C = Ctx(a.config, a.version, a.device)
+    cfg, sha, tnk1 = C.cfg, C.sha, C.tnk1
+    if a.folds is not None and not 1 <= a.folds <= len(C.splits["cv"]):
+        ap.error("--folds is outside the available fold range")
+    stem = Path(a.out) if a.out else C.runs / "stage3b_transfer"
+    if not a.out and a.index is not None:
+        stem = stem.with_name(f"{stem.name}_{a.index}")
+    stem.parent.mkdir(parents=True, exist_ok=True)
+    # Descriptive only. No donor choice is passed from this report into CV.
+    sel = run_task_selection(cfg, C.kinome_train_df(), tnk1, str(stem), a.min_overlap)
     if a.task_selection_only:
         Path(f"{stem}_task_selection.json").write_text(
             json.dumps({"dataset_sha256": sha, "target": tnk1, **sel},
@@ -149,7 +146,6 @@ def main(argv=None) -> int:
         return 0
 
     # ---- experiment B -----------------------------------------------------------------
-    from tnk1.context import Ctx
     from tnk1.models.pipeline import kinome_stage
     from tnk1.models.trainer import predict
     from tnk1.transfer import get_strategy
@@ -164,6 +160,8 @@ def main(argv=None) -> int:
         names = [s.strip() for s in a.strategies.split(",") if s.strip()]
     else:
         names = list(LADDER)
+    if not names or len(set(names)) != len(names):
+        ap.error("Select distinct fine-tuning strategies")
     unknown = [n for n in names if n not in LADDER]
     if unknown:
         from tnk1.transfer import describe
@@ -171,15 +169,8 @@ def main(argv=None) -> int:
                          f"{sorted(describe())}")
     print(f"\n[transfer] === fine-tuning ladder: {', '.join(names)} ===")
 
-    C = Ctx(a.config, a.version, a.device)
-    store, desc = C.store, C.desc_store()
-    ssl_ckpt = proc / "ssl_encoder.pt"
-    ssl = str(ssl_ckpt) if ssl_ckpt.exists() else None
-    if ssl is None:
-        print(f"[transfer] NOTE {ssl_ckpt} absent; the trunk starts from random init. "
-              f"That changes what every strategy is adapting FROM, so do not compare "
-              f"these numbers with a run that had it.")
-
+    store = C.store
+    ssl = C.ssl_checkpoint()
     folds = C.splits["cv"][: a.folds] if a.folds else C.splits["cv"]
     rows = []
     for f in folds:
@@ -198,17 +189,16 @@ def main(argv=None) -> int:
         print(f"[transfer] fold {fold}: pretraining the shared trunk "
               f"(train {len(tr)} / val {len(va) if va is not None else 0} / test {len(te)})")
         seed_everything(a.seed + fold)
-        kin = C.kinome_train_df()
-        kin = kin[~kin.inchikey_block1.isin(te_keys)]
+        va_keys = set(inner["val"]) if inner else set()
+        kin = C.kinome_train_df(held_out=te_keys | va_keys)
+        desc = C.desc_store(kin)
         trunk = kinome_stage(cfg, kin, store, desc, ssl, "B", seed=a.seed + fold,
                              device=a.device)
-        trunk_state = {k: v.detach().clone() for k, v in trunk.state_dict().items()}
 
         for name in names:
             import copy as _copy
             t0 = time.time()
             model = _copy.deepcopy(trunk)
-            model.load_state_dict(trunk_state)
             seed_everything(a.seed + fold)
             logs = []
             try:
@@ -223,9 +213,11 @@ def main(argv=None) -> int:
             from tnk1.models.pipeline import _mk
             kmap = {u: i for i, u in enumerate(store["ids"])}
             mu, lv = predict(fitted, _mk(te, kmap, desc), a.device)
-            rep = full_report(te.pact.values, mu, np.sqrt(np.exp(lv)))
+            sd = np.exp(0.5 * lv) if cfg["finetune"]["loss"] == "nll" else None
+            rep = full_report(te.pact.values, mu, sd)
+            rep.setdefault("err_unc_rho", np.nan)
             rows.append({"strategy": name, "fold": fold, "status": "ok",
-                         "seconds": time.time() - t0,
+                         "train_n": len(tr), "seconds": time.time() - t0,
                          "phases": json.dumps([l for l in logs if "phase" in l]),
                          **rep})
             print(f"[transfer]   {name:16} rho {rep['spearman']:+.3f}  "
@@ -237,10 +229,16 @@ def main(argv=None) -> int:
     R = pd.DataFrame(rows)
     R.to_csv(f"{stem}.csv", index=False)
     ok = R[R.status == "ok"]
+    counts = ok.groupby("strategy").size()
+    incomplete = [name for name in names if counts.get(name, 0) != len(folds)]
+    ok = ok[~ok.strategy.isin(incomplete)]
 
     out = {"dataset_sha256": sha, "version": a.version, "strategies": names,
            "incumbent": a.incumbent, "n_folds": int(ok.fold.nunique()),
-           "ssl_encoder": ssl, "task_selection": sel, "comparisons": {}}
+           "ssl_encoder": str(ssl) if ssl else None, "task_selection": sel, "comparisons": {},
+           "kinase_features": store["feature_source"],
+           "incomplete": incomplete, "seed": a.seed, "requested_folds": len(folds),
+           "subsampled_rows": C.subsampled, "evaluation": "development_scaffold_cv"}
     if not ok.empty:
         S = ok.groupby("strategy")[["rmse", "spearman", "err_unc_rho"]].agg(["mean", "std"])
         print(f"\n[transfer] === per-fold mean over {ok.fold.nunique()} folds ===")
@@ -249,7 +247,6 @@ def main(argv=None) -> int:
 
         if a.incumbent in set(ok.strategy) and ok.strategy.nunique() > 1:
             inc = ok[ok.strategy == a.incumbent].set_index("fold").sort_index()
-            pv, order = [], []
             print(f"\n[transfer] === paired against `{a.incumbent}` "
                   f"(Nadeau-Bengio corrected) ===")
             for name in sorted(set(ok.strategy) - {a.incumbent}):
@@ -258,20 +255,21 @@ def main(argv=None) -> int:
                 if len(common) < 3:
                     continue
                 d = ch.loc[common, "spearman"].values - inc.loc[common, "spearman"].values
-                c = corrected_resampled_ttest(d, np.zeros_like(d), k_folds=5)
+                if not np.isfinite(d).all():
+                    continue
+                c = corrected_resampled_ttest(d, np.zeros_like(d), n_train=inc.train_n.sum(), n_test=inc.n.sum())
                 out["comparisons"][name] = c
-                pv.append(c["p"])
-                order.append(name)
                 print(f"  {name:16} d_rho {c['mean_diff']:+.4f}  p={c['p']:.4f}  "
                       f"n={c['n']}  "
                       f"{'BETTER' if c['mean_diff'] > 0 else 'worse'}")
-            if pv:
-                for n, padj in zip(order, holm(pv)):
-                    out["comparisons"][n]["p_holm"] = float(padj)
+            adjust_comparisons(out["comparisons"].values())
     Path(f"{stem}.json").write_text(json.dumps(out, indent=2, default=float))
     print(f"\n[transfer] wrote {stem}.csv")
     print(f"[transfer] wrote {stem}.json")
     print(f"[transfer] wrote {stem}_task_selection.csv")
+    if incomplete:
+        print(f"[transfer] Incomplete strategies excluded from ranking: {incomplete}")
+        return 1
     return 0
 
 

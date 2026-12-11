@@ -54,7 +54,7 @@ def filter_measurable(df: pd.DataFrame, *, type_col: str = "activity_type",
        and read as very weak binders, dragging predictions down.
 
     Applying both filters to the 4.8M store keeps **1,315,069** rows, which is the
-    ~1.35M that CHANGES_V2.md documents as usable. The previous code kept 4,796,129.
+    ~1.35M that docs/archive/CHANGES_V2.md documents as usable. The previous code kept 4,796,129.
     """
     d = df
     n0 = len(d)
@@ -169,9 +169,11 @@ def prepare_records(df: pd.DataFrame) -> pd.DataFrame:
         rel = rel.replace({"": "=", None: "="})
     else:
         rel = pd.Series("=", index=d.index, dtype="object")
-    d["relation"] = rel
-    d = d[d["value_nM"] > 0]
-    d = d[~d["relation"].isin(["<", "<=", "<<"])]
+    d["relation"] = rel.astype(str).str.strip().replace({"": "=", "≤": "<=", "≥": ">="})
+    value = pd.to_numeric(d["value_nM"], errors="coerce")
+    d["value_nM"] = value
+    keep = np.isfinite(value) & value.gt(0) & d.relation.isin(["=", ">", ">=", ">>"])
+    d = d.loc[keep].copy()
     d["censored"] = d["relation"].isin([">", ">=", ">>"]).astype(int)
     d["pact"] = to_pactivity(d["value_nM"])
     return d
@@ -197,6 +199,6 @@ def aggregate_replicates(d: pd.DataFrame, range_max: float = 1.0, policy: str = 
             rows.append({**dict(zip(keys, k)), "smiles": g.smiles.iloc[0], "scaffold": g.scaffold.iloc[0],
                          "pact": float(g.pact.min()), "censored": 1, "n_rep": len(g), "sigma_rep": np.nan,
                          "source": "|".join(sorted(set(g.source.astype(str))))})
-    out = pd.DataFrame(rows)
+    out = pd.DataFrame(rows, columns=keys + ["smiles", "scaffold", "pact", "censored", "n_rep", "sigma_rep", "source"])
     out["weight"] = 1.0
     return out

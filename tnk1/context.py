@@ -19,6 +19,11 @@ class Ctx:
         self.splits = json.loads((self.proc / f"splits_{version}.json").read_text())
         self.tnk1 = self.cfg["targets"]["tnk1"]
         self.test_keys, self.dev_keys = set(self.splits["test_keys"]), set(self.splits["dev_keys"])
+        from .data.splits import validate_tnk1_splits
+        if self.splits.get("dataset_sha256", self.sha) != self.sha:
+            raise ValueError("Frozen splits belong to a different dataset")
+        if "cv" in self.splits or self.dev_keys or self.test_keys:
+            validate_tnk1_splits(self.splits, self.df[self.df.uniprot_id == self.tnk1])
         self.subsampled = self._maybe_subsample()
 
     def _maybe_subsample(self) -> int | None:
@@ -109,30 +114,59 @@ class Ctx:
     @property
     def store(self):
         from .models.kinase_features import load_store
-        return load_store(self.proc / "kinase_store.npz")
+        return load_store(self.proc / "kinase_store.npz", target=self.tnk1)
 
-    def desc_scaler(self):
+    def desc_scaler(self, training_rows=None):
+        import hashlib
         p = self.proc / "desc_scaler.pkl"
-        if p.exists(): return pickle.loads(p.read_bytes())
+        meta_path = p.with_suffix('.json')
+        rows = self.kinome_train_df() if training_rows is None else training_rows
+        signature = {'dataset_sha256': self.sha,
+                     'training_keys_sha256': hashlib.sha256('\n'.join(sorted(set(rows.inchikey_block1))).encode()).hexdigest(),
+                     'n_desc': self.cfg['model']['n_desc'],
+                     'cap': self.cfg.get('data', {}).get('desc_scaler_n', 200_000)}
+        if training_rows is None and p.exists():
+            if not meta_path.exists() or json.loads(meta_path.read_text()) != signature:
+                raise ValueError('Descriptor scaler has absent/mismatched training provenance. '
+                                 'Use a fresh processed directory and retrain; do not mix legacy checkpoints with a new scaler.')
+            return pickle.loads(p.read_bytes())
         from .baselines.features import rdkit_descriptors, DescriptorScaler
         # The scaler only needs enough molecules to estimate 200 robust quantiles, but the
         # hardcoded 50k was an arbitrary ceiling. Driven by cfg so a full-data run can fit
         # on every unique structure; set data.desc_scaler_n to 0 for "use all".
         n_cap = self.cfg.get("data", {}).get("desc_scaler_n", 200_000)
-        n_uniq = self.df.smiles.nunique()
+        n_uniq = rows.smiles.nunique()
         n = n_uniq if not n_cap else min(n_cap, n_uniq)
-        smi = self.df.smiles.drop_duplicates().sample(n, random_state=0)
+        smi = rows.smiles.drop_duplicates().sample(n, random_state=0)
         sc = DescriptorScaler().fit(rdkit_descriptors(list(smi), self.cfg["model"]["n_desc"]))
-        p.write_bytes(pickle.dumps(sc)); return sc
+        if training_rows is None:
+            p.write_bytes(pickle.dumps(sc))
+            meta_path.write_text(json.dumps(signature, indent=2))
+        return sc
 
-    def desc_store(self):
+    def desc_store(self, training_rows=None):
         from .models.data import DescStore
-        return DescStore(self.desc_scaler())
+        return DescStore(self.desc_scaler(training_rows))
 
-    def kinome_train_df(self, exclude_uniprots=()):
+    def ssl_checkpoint(self):
+        """A global SSL model is transductive unless explicitly permitted."""
+        path = self.proc / "ssl_encoder.pt"
+        if self.cfg.get("data", {}).get("allow_transductive_ssl", False):
+            if not path.is_file():
+                raise FileNotFoundError(f"Requested SSL checkpoint is absent: {path}")
+            return path
+        return None
+
+    def kinome_train_df(self, exclude_uniprots=(), *, held_out=()):
         """Leakage-safe kinome training table: TNK1 test compounds removed from ALL kinases."""
         from .data.splits import kinome_train_mask
-        return self.df[kinome_train_mask(self.df, self.test_keys, exclude_uniprots)].reset_index(drop=True)
+        excluded = self.test_keys | set(held_out)
+        mask = kinome_train_mask(self.df, excluded, exclude_uniprots)
+        # Other targets can contain analogues from a held-out TNK1 scaffold.
+        if "scaffold" in self.df.columns:
+            blocked = self.df.loc[self.df.inchikey_block1.isin(excluded), "scaffold"].unique()
+            mask &= ~self.df.scaffold.isin(blocked).to_numpy()
+        return self.df[mask].reset_index(drop=True)
 
     def tnk1_rows(self, keys, censored=True):
         d = self.df[(self.df.uniprot_id == self.tnk1) & self.df.inchikey_block1.isin(set(keys))]

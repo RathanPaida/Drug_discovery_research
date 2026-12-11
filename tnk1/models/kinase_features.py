@@ -42,46 +42,69 @@ def composite_similarity(klifs_sim: np.ndarray, esm_sim: np.ndarray, w_klifs=0.7
     return w_klifs * np.clip(klifs_sim, 0, 1) + w_esm * np.clip(esm_sim, 0, 1)
 
 
-def build_kinase_store(kin_df, tnk1_uniprot, device="cuda", w_klifs=0.7, w_esm=0.3) -> dict:
+def validate_kinase_table(kin_df, tnk1_uniprot):
     """kin_df columns: uniprot_id, gene_name, domain_sequence, klifs_pocket_85."""
     ids = kin_df.uniprot_id.tolist()
-    klifs = np.stack([klifs_encode(p) for p in kin_df.klifs_pocket_85])
-    t = ids.index(tnk1_uniprot) if tnk1_uniprot in ids else 0
-    sim_k = np.array([klifs_identity(kin_df.klifs_pocket_85.iloc[i], kin_df.klifs_pocket_85.iloc[t]) for i in range(len(ids))])
-
-    has_real_seqs = len(kin_df) > 0 and all(isinstance(s, str) and len(s) > 50 for s in kin_df.domain_sequence)
-    if has_real_seqs:
-        try:
-            esm = esm_embed(kin_df.domain_sequence.tolist(), device=device)
-            en = esm / np.linalg.norm(esm, axis=1, keepdims=True)
-            sim_e = en @ en[t]
-            S = composite_similarity(sim_k, sim_e, w_klifs, w_esm)
-            esm_z = (esm - esm.mean(0)) / (esm.std(0) + 1e-6)
-        except Exception as exc:
-            has_real_seqs = False
-            print(f"ESM-2 embedding skipped ({exc}).")
-
-    if not has_real_seqs:
-        print("Loading precomputed Stage 3.4 S_k similarity scores and standardized 1280d kinase pocket representations...")
-        from pathlib import Path
-        import pandas as pd
-        from ..utils.paths import feature_file
-        feat_p = feature_file("kinome_similarity_scores.parquet")
-        if feat_p.exists():
-            df_sim = pd.read_parquet(feat_p)
-            sk_map = dict(zip(df_sim["uniprot_id"], df_sim["composite_similarity_Sk"]))
-            S = np.array([sk_map.get(u, sim_k[i]) for i, u in enumerate(ids)], dtype=np.float32)
-        else:
-            S = sim_k.astype(np.float32)
-
-        rng = np.random.RandomState(42)
-        proj = rng.randn(425, 1280).astype(np.float32) / np.sqrt(425)
-        raw_esm = klifs @ proj
-        esm_z = (raw_esm - raw_esm.mean(0)) / (raw_esm.std(0) + 1e-6)
-
-    return {"ids": ids, "esm": esm_z.astype(np.float32), "klifs": klifs, "S": S.astype(np.float32)}
+    if tnk1_uniprot not in ids or len(ids) != len(set(ids)) or kin_df.uniprot_id.isna().any():
+        raise ValueError("Kinase table requires unique IDs and the configured target")
+    pockets = kin_df.klifs_pocket_85.tolist()
+    if any(not isinstance(s, str) or len(s) != 85 for s in pockets):
+        raise ValueError("Each KLIFS pocket must contain 85 positions")
+    return ids, pockets
 
 
-def save_store(store, path): np.savez(path, ids=np.array(store["ids"]), esm=store["esm"], klifs=store["klifs"], S=store["S"])
-def load_store(path):
-    z = np.load(path, allow_pickle=False); return {"ids": z["ids"].tolist(), "esm": z["esm"], "klifs": z["klifs"], "S": z["S"]}
+def build_kinase_store(kin_df, tnk1_uniprot, device="cuda", w_klifs=0.7, w_esm=0.3) -> dict:
+    ids, pockets = validate_kinase_table(kin_df, tnk1_uniprot)
+    klifs = np.stack([klifs_encode(p) for p in pockets])
+    t = ids.index(tnk1_uniprot)
+    sim_k = np.array([klifs_identity(p, pockets[t]) for p in pockets])
+    seqs = kin_df.get("domain_sequence", [])
+    has_seqs = len(seqs) == len(ids) and all(
+        isinstance(s, str) and len(s) > 50 and set(s) <= (set(KD) | set("XBZUO")) for s in seqs)
+    if has_seqs:
+        # Failure to embed supplied sequences must surface to the caller.
+        esm = esm_embed(list(seqs), device=device)
+        norms = np.linalg.norm(esm, axis=1, keepdims=True)
+        if not np.isfinite(norms).all() or (norms == 0).any():
+            raise ValueError("Invalid ESM embeddings")
+        en = esm / norms
+        S = composite_similarity(sim_k, en @ en[t], w_klifs, w_esm)
+        esm_z = (esm - esm.mean(0)) / (esm.std(0) + 1e-6)
+        source = "esm2_and_klifs"
+    else:
+        # A projection of the pocket encodes no additional sequence information.
+        if not klifs[t].any():
+            raise ValueError("Target has neither usable domain sequences nor a KLIFS pocket")
+        esm_z = np.empty((len(ids), 0), dtype=np.float32)
+        S = sim_k
+        source = "klifs_only"
+        print("Complete domain sequences unavailable. Using KLIFS features and pocket similarity only.")
+    return {"ids": ids, "esm": esm_z.astype(np.float32), "klifs": klifs,
+            "S": S.astype(np.float32), "feature_source": source, "target": tnk1_uniprot}
+
+
+def save_store(store, path):
+    from pathlib import Path
+    path = Path(path)
+    temp = path.with_suffix(".tmp.npz")
+    np.savez(temp, ids=np.asarray(store["ids"], str), esm=store["esm"], klifs=store["klifs"],
+             S=store["S"], feature_source=store["feature_source"], target=store["target"])
+    temp.replace(path)
+
+
+def load_store(path, target=None):
+    with np.load(path, allow_pickle=False) as z:
+        if "feature_source" not in z or "target" not in z:
+            raise ValueError("Unverified legacy kinase features. Rebuild with run_stage3_transfer.py store.")
+        store = {"ids": z["ids"].tolist(), "esm": z["esm"], "klifs": z["klifs"], "S": z["S"],
+                 "feature_source": str(z["feature_source"].item()), "target": str(z["target"].item())}
+    if target is not None and store["target"] != target:
+        raise ValueError("Kinase store was built for a different target")
+    n = len(store["ids"])
+    if (not n or len(set(store["ids"])) != n or store["target"] not in store["ids"]
+            or store["feature_source"] not in ("klifs_only", "esm2_and_klifs")
+            or store["klifs"].shape != (n, 425) or store["S"].shape != (n,)
+            or store["esm"].shape != (n, 0 if store["feature_source"] == "klifs_only" else 1280)
+            or not all(np.isfinite(store[k]).all() for k in ("klifs", "esm", "S"))):
+        raise ValueError("Malformed kinase feature store")
+    return store

@@ -57,6 +57,8 @@ def calibrate_centre(values, target_frac=0.30) -> float:
     v = v[np.isfinite(v)]
     if v.size == 0:
         raise ValueError("no finite values to calibrate against")
+    if not 0 < target_frac < 1:
+        raise ValueError("calibrate_target_frac must lie strictly between zero and one")
     return float(np.percentile(v, 100.0 * (1.0 - target_frac)))
 
 
@@ -179,6 +181,8 @@ def require_endpoints(ep: dict, n: int, names=REQUIRED_ENDPOINTS) -> dict:
             raise ValueError(f"endpoint '{k}' has length {v.shape[0]}, expected {n}")
         if not np.isfinite(v).all():
             raise ValueError(f"endpoint '{k}' contains non-finite predictions")
+        if k in ("herg", "ames", "cyp3a4", "cyp2d6") and np.any((v < 0) | (v > 1)):
+            raise ValueError(f"endpoint '{k}' has probabilities outside [0, 1]")
         out[k] = v
     return out
 
@@ -322,6 +326,12 @@ def aggregate(comps: dict, weights: dict, gate, veto: dict | None = None,
     (= manual as written). Enable via cfg rl.veto after reviewing with the PI."""
     components = components or COMPONENTS
     wsum = sum(weights[c] for c in components)
+    if not np.isfinite(wsum) or wsum <= 0 or any(weights[c] < 0 for c in components):
+        raise ValueError("Reward weights must be finite, nonnegative and have positive sum")
+    for c in set(components) | set(veto or {}):
+        values = np.asarray(comps[c], float)
+        if not np.isfinite(values).all() or np.any((values < 0) | (values > 1)):
+            raise ValueError(f"Invalid reward component: {c}")
     logr = sum(weights[c] / wsum * np.log(np.maximum(np.asarray(comps[c], float), 1e-4)) for c in components)
     out = np.asarray(gate, float) * np.exp(logr)
     for c, thr in (veto or {}).items():

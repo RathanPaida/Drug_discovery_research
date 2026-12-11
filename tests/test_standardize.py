@@ -199,21 +199,27 @@ def test_mk_falls_back_to_tau_only_for_a_censored_row_with_no_value():
     assert ds.y[1] == pytest.approx(7.0)
 
 
-def test_mk_drops_rows_whose_kinase_is_absent_from_the_store():
+def test_mk_refuses_a_row_whose_kinase_is_absent_from_the_store():
     """`kinome_stage` maps uniprot -> index; a row naming an unknown kinase has no column
-    to predict. Silently keeping it would index past the embedding table."""
+    to predict. `_mk` used to drop it quietly, which shrinks the training set invisibly.
+    The caller now filters on purpose and `_mk` refuses whatever is left over."""
     df = _frame([7.0, 7.0], [0, 0], uni=("U0", "UNKNOWN"))
-    ds = _mk(df, {"U0": 0}, _store())
-    assert len(ds) == 1
-    assert ds.kin.tolist() == [0]
+    with pytest.raises(ValueError, match="kinase missing"):
+        _mk(df, {"U0": 0}, _store())
+    kept = df[df.uniprot_id.isin({"U0"})].reset_index(drop=True)
+    ds = _mk(kept, {"U0": 0}, _store())
+    assert len(ds) == 1 and ds.kin.tolist() == [0]
 
 
-def test_mk_aligns_external_weights_after_dropping_rows():
-    """The weight vector is positional. If rows are dropped without subsetting the weights,
-    every surviving row gets a neighbour's weight."""
+def test_mk_keeps_external_weights_positional_with_the_rows_it_is_given():
+    """The weight vector is positional. The caller that drops rows has to subset the
+    weights with the same mask, or every surviving row gets a neighbour's weight."""
     df = _frame([7.0, 8.0], [0, 0], uni=("UNKNOWN", "U0"))
     w = np.array([99.0, 2.0])
-    ds = _mk(df, {"U0": 0}, _store(), weights=w)
+    with pytest.raises(ValueError, match="kinase missing"):
+        _mk(df, {"U0": 0}, _store(), weights=w)
+    valid = df.uniprot_id.isin({"U0"}).values
+    ds = _mk(df[valid].reset_index(drop=True), {"U0": 0}, _store(), weights=w[valid])
     assert len(ds) == 1
     assert ds.y[0] == pytest.approx(8.0)
     assert ds.w[0] == pytest.approx(2.0), "weights were not realigned to the kept rows"

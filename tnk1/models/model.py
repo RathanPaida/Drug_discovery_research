@@ -27,6 +27,8 @@ class KinomeModel(nn.Module):
             e_dim, k_dim = kin_store["esm"].shape[1], kin_store["klifs"].shape[1]
             for name, got, want in (("esm_dim", e_dim, m.get("esm_dim")),
                                     ("klifs_dim", k_dim, m.get("klifs_dim"))):
+                if name == "esm_dim" and kin_store.get("feature_source") == "klifs_only" and got == 0:
+                    continue
                 if want is not None and int(want) != got:
                     raise ValueError(
                         f"kinase store disagrees with cfg.model.{name}: store has {got}, "
@@ -54,8 +56,7 @@ class KinomeModel(nn.Module):
     def forward(self, b: dict, desc, assay, kin_idx):
         z = torch.cat([self.enc(b), desc], 1)
         if self.design == "B":
-            k_idx = kin_idx.clamp(0, len(self.kin_feat) - 1)
-            zk = self.kproj(self.kin_feat[k_idx])
+            zk = self.kproj(torch.index_select(self.kin_feat, 0, kin_idx))
             o = self.head(torch.cat([z, zk, assay], 1))
             if self.head_type == "evidential":
                 return o

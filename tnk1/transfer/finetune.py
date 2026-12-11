@@ -80,10 +80,17 @@ def encoder_blocks(model):
     """
     enc = model.enc
     groups = []
-    for name in ("W_i", "W_m", "W_a", "attn", "norm"):
+    for name in ("W_i", "W_m"):
         mod = getattr(enc, name, None)
         if mod is not None:
             groups.append((name, list(mod.parameters())))
+    readout = []
+    for name in ("W_a", "attn", "norm"):
+        module = getattr(enc, name, None)
+        if module is not None:
+            readout.extend(module.parameters())
+    if readout:
+        groups.append(("readout", readout))
     return groups
 
 
@@ -143,28 +150,21 @@ class EMA:
         return model
 
 
-def apply_mixout(model, ref_state, p=0.1):
-    """Replace each weight with its PRETRAINED value with probability `p`, in place.
-
-    Mixout (Lee, Cho & Kang, ICLR 2020). Dropout pulls weights toward 0; mixout pulls them
-    toward the pretrained point, so the implicit regulariser is an L2 penalty on the
-    DEVIATION from pretraining -- the same target L2-SP penalises deterministically. Call
-    once per step before the forward pass.
-
-    Implemented as a weight perturbation rather than as a module replacement: the D-MPNN
-    is a small custom encoder, and swapping its Linear layers for mixout variants would
-    change its state_dict keys and break every existing checkpoint.
-    """
+def mixout_forward(model, ref_state, p):
+    """Sample temporary weights only for training, preserving the optimizer state."""
     import torch
-    if p <= 0:
-        return model
-    with torch.no_grad():
-        for n, prm in model.named_parameters():
-            if n not in ref_state or prm.dim() < 2:
-                continue            # biases and norms left alone, as in the paper
-            mask = torch.rand_like(prm) < p
-            prm[mask] = ref_state[n].to(prm.device)[mask]
-    return model
+    if not 0 <= p < 1:
+        raise ValueError("mixout_p must be in [0, 1)")
+
+    def forward(*args):
+        mixed = {}
+        for name, param in model.named_parameters():
+            if param.requires_grad and param.ndim >= 2:
+                anchor = ref_state[name]
+                mixed[name] = anchor + torch.nn.functional.dropout(param - anchor, p, training=True)
+        return torch.func.functional_call(model, mixed, args)
+
+    return forward
 
 
 # ------------------------------------------------------------------------- strategies
@@ -265,9 +265,9 @@ def ft_surgical(cfg, model, tr, va, store, desc_store, device="cuda", seed=42, l
         chosen_name, chosen = match[0]
 
     _set_grad(model.parameters(), False)
-    _set_grad(chosen + model.kproj_params() + model.head_params(), True)
+    _set_grad(chosen + model.head_params(), True)
     p2 = ft["phase2"]
-    groups = [{"params": model.kproj_params() + model.head_params(), "lr": p2["lr_head"]}]
+    groups = [{"params": model.head_params(), "lr": p2["lr_head"]}]
     if chosen:
         groups.insert(0, {"params": chosen, "lr": p2["lr_enc"]})
     opt = torch.optim.AdamW(groups)
@@ -303,23 +303,26 @@ def ft_gradual(cfg, model, tr, va, store, desc_store, device="cuda", seed=42, lo
 
     blocks = encoder_blocks(model)
     _set_grad(model.parameters(), False)
+    if lr_decay < 1 or epochs_per_block < 1:
+        raise ValueError("Invalid gradual unfreezing schedule")
     live = model.kproj_params() + model.head_params()
     _set_grad(live, True)
-    opt = torch.optim.AdamW([{"params": live, "lr": p2["lr_head"]}])
+    groups = [{"params": live, "lr": p2["lr_head"]}]
+    opt = torch.optim.AdamW(groups)
     run_epochs(model, TR, VA, device, epochs_per_block, opt, None, mode, ref_state=ref,
                alphas=alphas, batch_size=32, seed=seed, log=log)
 
     for depth, (name, params) in enumerate(reversed(blocks), start=1):
         _set_grad(params, True)
         lr = p2["lr_enc"] / (lr_decay ** (depth - 1))
-        groups = [{"params": params, "lr": lr},
-                  {"params": live, "lr": p2["lr_head"]}]
+        # Each phase restores its own best checkpoint. Start fresh optimizer
+        # moments while retaining the separate learning rate for every live block.
+        groups.append({"params": params, "lr": lr})
         opt = torch.optim.AdamW(groups)
         if log:
             log({"phase": "gradual_unfreeze", "block": name, "depth": depth, "lr": lr})
         run_epochs(model, TR, VA, device, epochs_per_block, opt, None, mode,
                    ref_state=ref, alphas=alphas, batch_size=32, seed=seed + depth, log=log)
-        live = params + live
     _set_grad(model.parameters(), True)
     return model
 
@@ -358,6 +361,8 @@ def ft_swa(cfg, model, tr, va, store, desc_store, device="cuda", seed=42, log=No
     opt = torch.optim.AdamW([{"params": mp_tail, "lr": p2["lr_enc"]},
                              {"params": model.head_params(), "lr": p2["lr_head"]}])
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, p2["epochs"])
+    if mode_ not in ("swa", "ema") or not 0 <= swa_start_frac < 1 or not 0 <= ema_decay < 1:
+        raise ValueError("Invalid averaging schedule")
     avg = SWA() if mode_ == "swa" else EMA(ema_decay)
     start = int(swa_start_frac * p2["epochs"])
 
@@ -379,14 +384,7 @@ def ft_swa(cfg, model, tr, va, store, desc_store, device="cuda", seed=42, log=No
 
 def ft_mixout(cfg, model, tr, va, store, desc_store, device="cuda", seed=42, log=None,
               mixout_p=0.1, **kw):
-    """The production recipe with Mixout applied each epoch. Lee, Cho & Kang, ICLR 2020.
-
-    Applied per EPOCH rather than per step: per-step perturbation of a 939k-parameter
-    trunk on 172 molecules was unstable in preliminary shape-checking, and the per-epoch
-    form keeps the stochastic-anchor interpretation while leaving the within-epoch
-    optimisation smooth. Flagged as a deviation from the paper, which perturbs per forward
-    pass.
-    """
+    """Full fine-tuning with differentiable Mixout on training forwards only."""
     import torch
     from ..models.pipeline import _mk
     from ..models.trainer import run_epochs
@@ -404,12 +402,9 @@ def ft_mixout(cfg, model, tr, va, store, desc_store, device="cuda", seed=42, log
         {"params": model.kproj_params() + model.head_params(), "lr": p2["lr_head"]}])
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, p2["epochs"])
 
-    def on_epoch(ep, val):
-        apply_mixout(model, ref, mixout_p)
-
     run_epochs(model, TR, VA, device, p2["epochs"], opt, sched, loss_mode, ref_state=ref,
                alphas=alphas, patience=p2["patience"], batch_size=32, seed=seed, log=log,
-               on_epoch=on_epoch)
+               train_forward=mixout_forward(model, ref, mixout_p))
     return model
 
 
@@ -424,7 +419,7 @@ STRATEGIES = {
     "surgical_first": (lambda *a, **k: ft_surgical(*a, block="first", **k),
                        "fine-tune only the first encoder block (the falsifier)"),
     "head_only": (lambda *a, **k: ft_surgical(*a, block="head_only", **k),
-                  "linear probe only: the frozen-features floor"),
+                  "head only, with both feature extractors frozen"),
     "gradual": (ft_gradual, "gradual unfreezing, discriminative LRs (Howard & Ruder 2018)"),
     "swa": (ft_swa, "production recipe + stochastic weight averaging (Izmailov et al. 2018)"),
     "ema": (lambda *a, **k: ft_swa(*a, mode_="ema", **k),

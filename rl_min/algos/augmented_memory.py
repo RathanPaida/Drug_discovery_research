@@ -92,21 +92,18 @@ def train_augmented_memory(prior, agent, vocab, scorer, cfg, device="cpu", log_e
         am_randomise     re-randomise SMILES each round (default True)
         am_purge         Selective Memory Purge of diversity-filtered scaffolds (default True)
     """
-    from ..dap import ReplayMemory, ScaffoldFilter
+    from ..dap import ReplayMemory, ScaffoldFilter, prepare_policy, score_rollout
     from ..model import encode_batch
 
-    rng = np.random.RandomState(cfg.seed)
     nprng = np.random.default_rng(cfg.seed)
-    torch.manual_seed(cfg.seed)
-    prior.to(device).eval()
-    for p in prior.parameters():
-        p.requires_grad_(False)
-    agent.to(device).train()
+    prepare_policy(prior, agent, vocab, cfg, device)
 
     opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr)
     dfilter = ScaffoldFilter(cfg.df_bucket, cfg.df_min_score)
     replay = ReplayMemory(cfg.replay_size)
     rounds = int(getattr(cfg, "am_rounds", 2))
+    if rounds < 0:
+        raise ValueError("am_rounds cannot be negative")
     do_rand = bool(getattr(cfg, "am_randomise", True))
     do_purge = bool(getattr(cfg, "am_purge", True))
 
@@ -120,14 +117,11 @@ def train_augmented_memory(prior, agent, vocab, scorer, cfg, device="cpu", log_e
                 "mechanism. Do not compare this run against one with RDKit present.",
                 RuntimeWarning, stacklevel=2)
 
-    def dap_loss(smis, scores):
+    def dap_loss(seqs, scores):
         """Per-molecule DAP loss over an arbitrary SMILES list. The one loss, reused."""
-        if not smis:
-            return None
-        seqs = encode_batch(vocab, smis, device)
-        a_nll = agent.nll(seqs)
+        a_nll = agent.nll(seqs, cfg.temperature)
         with torch.no_grad():
-            p_nll = prior.nll(seqs)
+            p_nll = prior.nll(seqs, cfg.temperature)
         s = torch.as_tensor(np.asarray(scores, float), dtype=torch.float32, device=device)
         return ((-p_nll + cfg.sigma * s) - (-a_nll)) ** 2
 
@@ -136,77 +130,53 @@ def train_augmented_memory(prior, agent, vocab, scorer, cfg, device="cpu", log_e
 
     for step in range(1, cfg.steps + 1):
         seqs, _ = agent.sample_with(vocab, cfg.batch_size, cfg.max_len, device, cfg.temperature)
-        smis = [vocab.decode(r) for r in seqs]
-        res = scorer(smis)
-        score = np.asarray(res["score"], dtype=float)
-        valid = np.asarray(res.get("valid", [bool(s) for s in smis]), dtype=bool)
-        scaffolds = res.get("scaffold", [None] * len(smis))
-        score = dfilter(scaffolds, score)
+        old_count = len(replay.smiles)
+        smis, score, valid, scaffolds, keys = score_rollout(
+            seqs, vocab, scorer, dfilter, replay, purge=do_purge)
 
-        replay.add([s_ for s_, v in zip(smis, valid) if v],
-                   [r for r, v in zip(score, valid) if v])
+        # Old rows were refreshed by score_rollout. Keep saturated new rows out of
+        # the buffer too, before they can evict a usable replay example.
+        blocked = np.array([dfilter.full(sc) and do_purge for sc in scaffolds], dtype=bool)
+        n_purged = old_count - len(replay.smiles)
+        replay.add(smis, np.where(blocked, 0.0, score), keys)
 
-        # --- Selective Memory Purge ---------------------------------------------------
-        # Drop buffer entries whose scaffold the diversity filter has saturated. Replaying
-        # the whole buffer A times per step without this amplifies whichever scaffold
-        # arrived first, which is the collapse the paper's purge step exists to prevent.
-        n_purged = 0
-        if do_purge and replay.smiles:
-            keep_i = []
-            for i, s_ in enumerate(replay.smiles):
-                sc = _murcko(s_)
-                if sc is not None and dfilter.counts.get(sc, 0) >= dfilter.bucket:
-                    continue
-                keep_i.append(i)
-            n_purged = len(replay.smiles) - len(keep_i)
-            if n_purged:
-                replay.smiles = [replay.smiles[i] for i in keep_i]
-                replay.scores = [replay.scores[i] for i in keep_i]
-
-        # --- round 0: the sampled batch ------------------------------------------------
         agent.train()
-        losses = []
-        base = dap_loss(smis, score)
-        if base is not None:
-            losses.append(base)
-
-        # --- rounds 1..A: the WHOLE buffer, re-randomised each time ---------------------
+        losses = [dap_loss(seqs, score)]
         n_aug = 0
-        for _ in range(max(0, rounds)):
+        for _ in range(rounds):
             if not replay.smiles:
                 break
             buf = list(replay.smiles)
             buf_scores = list(replay.scores)
             if do_rand:
-                buf = randomise_smiles(buf, nprng)
-            try:
-                l = dap_loss(buf, buf_scores)
-            except KeyError:
-                # A randomised SMILES can contain a token the prior's vocabulary lacks;
-                # `Vocabulary.encode` raises rather than mapping to a silent UNK, which is
-                # the right behaviour. Skip that round instead of crashing the run.
-                continue
-            if l is not None:
-                losses.append(l)
-                n_aug += len(buf)
+                # Fall back per molecule when a randomized spelling is outside the
+                # prior vocabulary. A bad spelling must not discard an entire round.
+                for i, candidate in enumerate(randomise_smiles(buf, nprng)):
+                    try:
+                        if len(vocab.encode(candidate)) <= cfg.max_len + 1:
+                            buf[i] = candidate
+                    except (KeyError, ValueError):
+                        continue
+            losses.append(dap_loss(encode_batch(vocab, buf, device), buf_scores))
+            n_aug += len(buf)
 
-        loss = torch.cat(losses).mean() if losses else None
-        if loss is not None:
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(agent.parameters(), cfg.grad_clip)
-            opt.step()
+        loss = torch.cat(losses).mean()
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(agent.parameters(), cfg.grad_clip, error_if_nonfinite=True)
+        opt.step()
 
-        fresh = {s_ for s_ in smis if s_} - seen
+        unique = {key for key in keys if key}
+        fresh = unique - seen
         seen |= fresh
         m = {"step": step,
-             "loss": float(loss.item()) if loss is not None else float("nan"),
+             "loss": float(loss.item()),
              "score_mean": float(score.mean()),
              "score_max": float(score.max()) if score.size else 0.0,
              "n_augmented": n_aug, "n_purged": n_purged,
              "buffer_size": len(replay.smiles),
              "validity": float(valid.mean()),
-             "uniqueness": len({s_ for s_ in smis if s_}) / max(len(smis), 1),
+             "uniqueness": len(unique) / len(smis),
              "novel_frac": len(fresh) / max(len(smis), 1),
              "n_scaffolds": len({s_ for s_ in scaffolds if s_}),
              "replay_best": float(max(replay.scores)) if replay.scores else 0.0,
@@ -215,13 +185,3 @@ def train_augmented_memory(prior, agent, vocab, scorer, cfg, device="cpu", log_e
         if logger and step % log_every == 0:
             logger(m)
     return history, replay
-
-
-def _murcko(smiles):
-    try:
-        from rdkit import Chem
-        from rdkit.Chem.Scaffolds import MurckoScaffold
-        m = Chem.MolFromSmiles(smiles)
-        return None if m is None else MurckoScaffold.MurckoScaffoldSmiles(mol=m)
-    except Exception:
-        return None

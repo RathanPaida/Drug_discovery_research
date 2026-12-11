@@ -44,6 +44,8 @@ class Vocabulary:
     def __init__(self, tokens: list[str]):
         self.itos = list(SPECIALS) + [t for t in tokens if t not in SPECIALS]
         self.stoi = {t: i for i, t in enumerate(self.itos)}
+        if len(self.stoi) != len(self.itos) or any(not t for t in self.itos):
+            raise ValueError("Vocabulary contains duplicate or empty tokens")
         self.pad, self.bos, self.eos = (self.stoi[t] for t in SPECIALS)
 
     def __len__(self) -> int:
@@ -60,7 +62,10 @@ class Vocabulary:
         """-> [BOS, ...tokens, EOS]. Unknown tokens raise rather than map to a silent UNK:
         an unknown token at RL time means the agent emitted something the prior's vocabulary
         cannot represent, which is a bug worth surfacing, not smoothing over."""
-        return [self.bos] + [self.stoi[t] for t in tokenize(smiles)] + [self.eos]
+        tokens = tokenize(smiles)
+        if "".join(tokens) != smiles:
+            raise ValueError("SMILES cannot be tokenized losslessly")
+        return [self.bos] + [self.stoi[t] for t in tokens] + [self.eos]
 
     def decode(self, ids) -> str:
         out = []
@@ -73,17 +78,20 @@ class Vocabulary:
             out.append(self.itos[i])
         return "".join(out)
 
+    def decode_generated(self, seqs) -> list[str]:
+        """Move a batch to the host once. A prefix cut off before EOS is invalid."""
+        rows = seqs.detach().cpu().tolist()
+        return [self.decode(row) if self.eos in row else "" for row in rows]
+
     def save(self, path) -> None:
         Path(path).write_text("\n".join(self.itos), encoding="utf-8")
 
     @classmethod
     def load(cls, path) -> "Vocabulary":
-        toks = Path(path).read_text(encoding="utf-8").split("\n")
-        v = cls.__new__(cls)
-        v.itos = toks
-        v.stoi = {t: i for i, t in enumerate(toks)}
-        v.pad, v.bos, v.eos = (v.stoi[t] for t in SPECIALS)
-        return v
+        toks = Path(path).read_text(encoding="utf-8").splitlines()
+        if toks[:len(SPECIALS)] != SPECIALS or len(toks) <= len(SPECIALS) or len(set(toks)) != len(toks):
+            raise ValueError("Malformed vocabulary or incompatible special token order")
+        return cls(toks[len(SPECIALS):])
 
 
 def pad_batch(seqs: list[list[int]], pad_id: int) -> torch.Tensor:

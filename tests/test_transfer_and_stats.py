@@ -8,7 +8,7 @@ Two things nothing in this repository could do before:
     gradient that competes with the 172 TNK1 measurements.
   * Produce a paired test that can actually reach p < 0.05. The exact Wilcoxon
     signed-rank test over 5 folds has a p-value FLOOR of 2/2^5 = 0.0625, which
-    `compare_critic.py` documents and `RUN_REPORT_V3_HPC.md` reports around. The
+    `compare_critic.py` documents and `docs/reports/RUN_REPORT_V3_HPC.md` reports around. The
     Nadeau-Bengio corrected resampled t-test is the test designed for scores that share
     training data.
 """

@@ -5,12 +5,32 @@ from scipy.stats import norm
 
 
 def expected_improvement(mu, sigma_epi, y_best, xi=0.05):
-    s = np.maximum(sigma_epi, 1e-9); z = (mu - y_best - xi) / s
-    return (mu - y_best - xi) * norm.cdf(z) + s * norm.pdf(z)
+    mu, sigma = _scores(mu, sigma_epi, xi)
+    if not np.isfinite(y_best):
+        raise ValueError("Invalid incumbent")
+    improvement = mu - y_best - xi
+    z = np.divide(improvement, sigma, out=np.zeros_like(mu), where=sigma > 0)
+    ei = improvement * norm.cdf(z) + sigma * norm.pdf(z)
+    return np.maximum(np.where(sigma > 0, ei, improvement), 0.0)
 
 
-def ucb(mu, sigma_epi, kappa=1.5): return mu + kappa * sigma_epi
-def lcb(mu, sigma_epi, k=1.0): return mu - k * sigma_epi
+def _scores(mu, sigma, coefficient):
+    mu, sigma = np.asarray(mu, float), np.asarray(sigma, float)
+    if (mu.shape != sigma.shape or mu.ndim > 1 or not np.isfinite(mu).all()
+            or not np.isfinite(sigma).all() or (sigma < 0).any()
+            or not np.isfinite(coefficient) or coefficient < 0):
+        raise ValueError("Invalid means, uncertainties or acquisition coefficient")
+    return mu, sigma
+
+
+def ucb(mu, sigma_epi, kappa=1.5):
+    mu, sigma = _scores(mu, sigma_epi, kappa)
+    return mu + kappa * sigma
+
+
+def lcb(mu, sigma_epi, k=1.0):
+    mu, sigma = _scores(mu, sigma_epi, k)
+    return mu - k * sigma
 
 
 def pareto_rank(objs: np.ndarray, stop_after: int | None = None) -> np.ndarray:
@@ -27,6 +47,11 @@ def pareto_rank(objs: np.ndarray, stop_after: int | None = None) -> np.ndarray:
     Stage 8 runs once per RL objective. Ranking every one of ~11 fronts to pick the top
     1,500 is work nobody reads.
     """
+    objs = np.asarray(objs, float)
+    if objs.ndim != 2 or not objs.shape[1] or not np.isfinite(objs).all():
+        raise ValueError("Expected a finite matrix of Pareto objectives")
+    if stop_after is not None and (not isinstance(stop_after, (int, np.integer)) or stop_after < 1):
+        raise ValueError("Expected a positive Pareto cutoff")
     n = len(objs); rank = np.full(n, -1); remaining = np.arange(n); f = 0; done = 0
     while len(remaining):
         sub = objs[remaining]; front = []
@@ -47,5 +72,7 @@ def pareto_rank(objs: np.ndarray, stop_after: int | None = None) -> np.ndarray:
 
 def top_by_pareto(objs: np.ndarray, k: int, tiebreak: np.ndarray | None = None) -> np.ndarray:
     r = pareto_rank(objs, stop_after=k)
-    tb = -(tiebreak if tiebreak is not None else objs.sum(1))
+    tb = -np.asarray(tiebreak if tiebreak is not None else np.asarray(objs, float).sum(1), float)
+    if tb.shape != r.shape or not np.isfinite(tb).all():
+        raise ValueError("Invalid Pareto tiebreak values")
     return np.lexsort((tb, r))[:k]

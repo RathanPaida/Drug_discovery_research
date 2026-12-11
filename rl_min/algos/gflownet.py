@@ -72,20 +72,13 @@ from .common import degeneracy_report
 def train_gflownet(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, logger=None):
     """Trajectory-balance GFlowNet. Same contract as `train_dap`: -> (history, replay).
 
-    `prior` is used only for the optional KL-anchor term and for logging; set
-    `cfg.gfn_prior_weight = 0.0` for pure TB. The anchor is not part of the TB objective
-    and is off by default -- it is available because this project's prior encodes 788k
-    molecules' worth of syntactic validity, and discarding that at step 1 wastes it.
+    Set gfn_prior_weight to zero for pure trajectory balance. The default uses
+    a prior anchor of 1.0 to discourage loss of syntactic validity.
     """
-    from ..dap import ReplayMemory, ScaffoldFilter
-    from ..model import encode_batch
+    from ..dap import ReplayMemory, ScaffoldFilter, batch_with_replay, prepare_policy, score_rollout
 
     rng = np.random.RandomState(cfg.seed)
-    torch.manual_seed(cfg.seed)
-    prior.to(device).eval()
-    for p in prior.parameters():
-        p.requires_grad_(False)
-    agent.to(device).train()
+    prepare_policy(prior, agent, vocab, cfg, device)
 
     beta = float(getattr(cfg, "gfn_beta", 1.0))
     r_floor = float(getattr(cfg, "gfn_r_floor", 1e-4))
@@ -115,6 +108,10 @@ def train_gflownet(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, 
     # the only one unclipped), and this ceiling. log_z* = beta*log_r - log_pf, and with the
     # anchor holding log_pf near the prior's ~-25 nats and log_r >= log(r_floor) = -9.2,
     # log_z* is about 16; 60 is generous headroom and still far below a runaway.
+    if (not np.isfinite([beta, r_floor, logz_lr, prior_w, logz_max]).all()
+            or min(beta, logz_lr, logz_max, guard_every) <= 0 or guard_after < 0
+            or not 0 < r_floor < 1 or prior_w < 0):
+        raise ValueError("Invalid GFlowNet reward scale, log-Z settings or guard interval")
     log_z = torch.zeros(1, device=device, requires_grad=True)
     opt = torch.optim.Adam([
         {"params": list(agent.parameters()), "lr": cfg.lr},
@@ -129,42 +126,25 @@ def train_gflownet(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, 
 
     for step in range(1, cfg.steps + 1):
         seqs, _ = agent.sample_with(vocab, cfg.batch_size, cfg.max_len, device, cfg.temperature)
-        smis = [vocab.decode(r) for r in seqs]
-        res = scorer(smis)
-        score = np.asarray(res["score"], dtype=float)
-        valid = np.asarray(res.get("valid", [bool(s) for s in smis]), dtype=bool)
-        scaffolds = res.get("scaffold", [None] * len(smis))
-        score = dfilter(scaffolds, score)
+        smis, score, valid, scaffolds, keys = score_rollout(
+            seqs, vocab, scorer, dfilter, replay)
 
-        r_smis, r_scores = replay.sample(cfg.replay_batch, rng)
-        if r_smis:
-            r_seqs = encode_batch(vocab, r_smis, device)
-            n = max(seqs.size(1), r_seqs.size(1))
-            pad = lambda t: torch.nn.functional.pad(t, (0, n - t.size(1)), value=vocab.pad)
-            batch_seqs = torch.cat([pad(seqs), pad(r_seqs)], 0)
-            batch_score = np.concatenate([score, r_scores])
-        else:
-            batch_seqs, batch_score = seqs, score
+        batch_seqs, batch_score = batch_with_replay(seqs, score, replay, vocab, cfg.replay_batch, rng)
 
         clamped = np.maximum(batch_score, r_floor)
         n_floored = int((batch_score < r_floor).sum())
         log_r = torch.as_tensor(np.log(clamped), dtype=torch.float32, device=device)
 
         agent.train()
-        agent_nll = agent.nll(batch_seqs)                  # = -log P_theta(x), summed
+        agent_nll = agent.nll(batch_seqs, cfg.temperature)                  # = -log P_theta(x), summed
         log_pf = -agent_nll
         # P_B == 1 on a sequence tree, so the backward terms vanish; see module docstring.
         tb = (log_z + log_pf - beta * log_r) ** 2
         loss = tb.mean()
+        with torch.no_grad():
+            prior_nll = prior.nll(batch_seqs, cfg.temperature)
         if prior_w > 0:
-            with torch.no_grad():
-                prior_nll = prior.nll(batch_seqs)
-            # keep the agent near the prior's syntax without changing the TB fixed point
-            # more than `prior_w` allows
             loss = loss + prior_w * torch.nn.functional.relu(agent_nll - prior_nll).mean()
-        else:
-            with torch.no_grad():
-                prior_nll = prior.nll(batch_seqs)
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
@@ -172,16 +152,16 @@ def train_gflownet(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, 
         # leaving it out of the clip is what let it ramp at ~logz_lr per step for 1000
         # steps unopposed (0.10 -> 93.72, which is 0.094/step: Adam's normalised step
         # times the learning rate, in one direction, every step).
-        torch.nn.utils.clip_grad_norm_(list(agent.parameters()) + [log_z], cfg.grad_clip)
+        torch.nn.utils.clip_grad_norm_(list(agent.parameters()) + [log_z], cfg.grad_clip, error_if_nonfinite=True)
         opt.step()
         with torch.no_grad():
             if float(log_z.item()) > logz_max or float(log_z.item()) < -logz_max:
                 logz_clamped += 1
                 log_z.clamp_(-logz_max, logz_max)
 
-        replay.add([s_ for s_, v in zip(smis, valid) if v],
-                   [r for r, v in zip(score, valid) if v])
-        fresh = {s_ for s_ in smis if s_} - seen
+        replay.add(smis, score, keys)
+        unique = {key for key in keys if key}
+        fresh = unique - seen
         seen |= fresh
         m = {"step": step, "loss": float(loss.item()),
              "log_z": float(log_z.detach().cpu().item()),
@@ -191,7 +171,7 @@ def train_gflownet(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, 
              "n_floored": n_floored, "beta": beta,
              "logz_clamped": logz_clamped, "prior_weight": prior_w,
              "validity": float(valid.mean()),
-             "uniqueness": len({s_ for s_ in smis if s_}) / max(len(smis), 1),
+             "uniqueness": len(unique) / len(smis),
              "novel_frac": len(fresh) / max(len(smis), 1),
              "n_scaffolds": len({s_ for s_ in scaffolds if s_}),
              "prior_nll": float(prior_nll.mean().item()),

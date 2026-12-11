@@ -208,18 +208,11 @@ def test_dedupe_matches_stage1_source():
 @pytest.mark.parametrize("name", ["hpc.yaml", "hpc_fast.yaml", "hpc_smoke.yaml",
                                   "default.yaml"])
 def test_configs_declare_the_extra_kinome_source(name):
-    """Every config that exists in THIS tree must list the source.
-
-    The repository root and the TO_RUN_ON_GPU bundle hold parallel copies of scripts,
-    tnk1/ and tests/, but the hpc*.yaml configs are bundle-only -- the root tree has
-    just default.yaml. An absent config is therefore skipped, not failed; a present
-    one that forgets the source is failed.
-    """
+    """Every local/HPC profile in the shared config directory lists the source."""
     import pathlib
     import yaml
     p = pathlib.Path(__file__).resolve().parents[1] / "configs" / name
-    if not p.exists():
-        pytest.skip(f"{name} does not exist in this tree")
+    assert p.exists(), f"shared config is missing: {name}"
     cfg = yaml.safe_load(p.read_text())
     extra = cfg["data"].get("extra_kinome_parquets")
     assert extra, f"{name} does not list extra_kinome_parquets"

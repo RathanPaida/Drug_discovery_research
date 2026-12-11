@@ -45,6 +45,7 @@ class DescStore:
     """Scaled 200-d RDKit descriptors keyed by SMILES (scaler fit on unlabeled/train molecules only)."""
     def __init__(self, scaler):
         self.scaler, self.cache = scaler, {}
+        self.n_desc = len(scaler.med) if hasattr(scaler, "med") else 200
         from ..utils.paths import features_dir
         # single resolver (honours $TNK1_FEATURES_DIR); the previous parents[3]/parents[4]
         # candidates were off by one and never resolved, so this always fell through to a
@@ -68,13 +69,15 @@ class DescStore:
         # calculation (~1-3 ms), so a small cache trades wall-clock, not correctness.
         _dc = _os.environ.get("TNK1_DESC_CACHE")
         max_entries = None if _dc in (None, "") else int(_dc)
-        if max_entries != 0 and p_npz and p_parq and p_npz.exists() and p_parq.exists():
+        if self.n_desc == 200 and max_entries != 0 and p_npz and p_parq and p_npz.exists() and p_parq.exists():
             try:
                 import pandas as pd
                 df_mol = pd.read_parquet(p_parq, columns=["canonical_smiles"])
                 npz = np.load(p_npz)
                 desc = npz["descriptors_200d"]
                 keys = df_mol.canonical_smiles.values
+                if desc.shape != (len(keys), self.n_desc):
+                    raise ValueError("Precomputed descriptor table has mismatched dimensions")
                 if max_entries is not None:
                     desc, keys = desc[:max_entries], keys[:max_entries]
                 # Transform in chunks. Doing it in one call holds the raw and the scaled
@@ -97,12 +100,22 @@ class DescStore:
                     RuntimeWarning, stacklevel=2,
                 )
 
+    def __getattr__(self, name):
+        # Instances restored from an older pickle -- and the test fixtures that skip the
+        # 788k preload with __new__ -- carry only `scaler` and `cache`. get() needs the
+        # descriptor width, so derive it from the scaler rather than failing on a store
+        # that is otherwise perfectly usable. Only reached when normal lookup fails.
+        if name == "n_desc":
+            med = getattr(self.scaler, "med", None)
+            return len(med) if med is not None else 200
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
     def get(self, smiles):
         miss = [s for s in dict.fromkeys(smiles) if s not in self.cache]
         if not miss:
             return np.stack([self.cache[s] for s in smiles])
         from ..baselines.features import rdkit_descriptors
-        local = dict(zip(miss, self.scaler.transform(rdkit_descriptors(miss))))
+        local = dict(zip(miss, self.scaler.transform(rdkit_descriptors(miss, self.n_desc))))
 
         # Build the answer BEFORE touching the cache. Trimming first cannot help when a
         # single call misses more rows than the ceiling (an empty cache has nothing to
@@ -138,7 +151,9 @@ def make_collate(ds: LabelledSet, device):
         idx = np.asarray(idx)
         b = to_torch(collate_graphs([get_graph(ds.smiles[i]) for i in idx]), device)
         T = lambda a, dt=None: torch.as_tensor(a[idx], dtype=dt).to(device)
-        asy = torch.zeros(len(idx), 3, device=device); asy[torch.arange(len(idx)), torch.as_tensor(ds.asy[idx], dtype=torch.long)] = 1
+        assay = T(ds.asy, torch.long)
+        # Unspecified assays have no active indicator. Never relabel them as IC50.
+        asy = torch.nn.functional.one_hot(assay + 1, num_classes=4)[:, 1:].float()
         return b, T(ds.desc, torch.float32), asy, T(ds.kin, torch.long), T(ds.y, torch.float32), T(ds.c, torch.long), T(ds.w, torch.float32)
     return fn
 
@@ -148,4 +163,6 @@ def loader(ds, device, batch_size=256, shuffle=True, seed=0):
     return DataLoader(ds, batch_size=batch_size, shuffle=shuffle, collate_fn=make_collate(ds, device), generator=g)
 
 
-def assay_index(types): return np.array([ASSAYS.index(t) if t in ASSAYS else 0 for t in types])
+def assay_index(types):
+    indices = {t.upper(): i for i, t in enumerate(ASSAYS)}
+    return np.array([indices.get(str(t).strip().upper(), -1) for t in types], dtype=np.int64)

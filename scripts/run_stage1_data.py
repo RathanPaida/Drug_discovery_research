@@ -16,6 +16,13 @@ from tnk1.utils.paths import resolve_path
 from tnk1.data import extract, activity, standardize, splits as sp
 
 
+def censor_flags(values):
+    flags = pd.to_numeric(values, errors="coerce")
+    if not flags.isin([0, 1]).all():
+        raise ValueError("Missing or invalid censoring flags. Check the source before assigning exact labels.")
+    return flags.astype("int8")
+
+
 def _next_version(proc: Path, current: str) -> str:
     """Suggest the next free `vN` so the error message names a usable alternative."""
     import re
@@ -41,14 +48,10 @@ def main():
 
     # 1. Ensure reference panel and kinases table exist
     ref_panel_path = raw_dir / "reference_panel.csv"
-    if not ref_panel_path.exists():
-        print(f"Creating reference panel at {ref_panel_path}...")
-        ref_df = pd.DataFrame([
-            {"name": "dasatinib", "smiles": "Cc1nc(Nc2ncc(C(=O)Nc3c(C)cccc3Cl)s2)cc(N2CCN(CCO)CC2)n1"},
-            {"name": "bosutinib", "smiles": "COc1cc(Nc2c(C#N)cnc3cc(OCCCN4CCN(C)CC4)c(OC)cc23)c(Cl)cc1Cl"},
-            {"name": "tp-0903", "smiles": "CC1=CN(C2CCNCC2)C(=O)C2=C1NC1=NC(NC3=CC=C(OCCN4CCCC4)C=C3)=NC=C21"}
-        ])
-        ref_df.to_csv(ref_panel_path, index=False)
+    from tnk1.docking.references import DEFAULT_PANEL, reference_panel
+    if not ref_panel_path.exists() and ref_panel_path.resolve() != DEFAULT_PANEL.resolve():
+        reference_panel().to_csv(ref_panel_path, columns=["name", "smiles"], index=False, mode="x")
+    reference_panel(ref_panel_path)
 
     from tnk1.utils.paths import features_dir as _features_dir
     features_dir = _features_dir()   # $TNK1_FEATURES_DIR aware; was a hardcoded d:/ path
@@ -57,11 +60,11 @@ def main():
     if not kinase_table_path.exists() and (features_dir / "kinome_similarity_scores.parquet").exists():
         print(f"Building kinase table at {kinase_table_path} from kinome similarity scores...")
         df_sim = pd.read_parquet(features_dir / "kinome_similarity_scores.parquet")
-        pockets = df_sim["klifs_pocket_sequence"].apply(lambda x: x if len(x) == 85 else "-" * 85)
+        pockets = df_sim["klifs_pocket_sequence"].apply(lambda x: x if isinstance(x, str) and len(x) == 85 else "-" * 85)
         kin_df = pd.DataFrame({
             "uniprot_id": df_sim["uniprot_id"],
             "gene_name": df_sim["gene_symbol"],
-            "domain_sequence": df_sim["uniprot_id"],
+            "domain_sequence": "",  # Accessions are not amino acid sequences.
             "klifs_pocket_85": pockets
         })
         kin_df.to_csv(kinase_table_path, index=False)
@@ -70,12 +73,12 @@ def main():
     uniprots = kin.uniprot_id.tolist()
 
     parts = []
-    if Path(d.get("chembl_sqlite", "")).exists():
+    if d.get("chembl_sqlite") and Path(d["chembl_sqlite"]).is_file():
         parts.append(extract.from_chembl(d["chembl_sqlite"], uniprots, d["standard_types"]))
-    if Path(d.get("bindingdb_tsv", "")).exists():
+    if d.get("bindingdb_tsv") and Path(d["bindingdb_tsv"]).is_file():
         parts.append(extract.from_bindingdb(d["bindingdb_tsv"], set(uniprots)))
     for key, src in (("pkis_csv", "pkis"), ("kinomescan_csv", "kinomescan"), ("dkk_csv", "dkk")):
-        if key in d and Path(d[key]).exists():
+        if d.get(key) and Path(d[key]).is_file():
             parts.append(extract.from_long_csv(d[key], src))
 
     # The harvester's merged master table (scripts/tnk1_harvest.py). Read through
@@ -85,7 +88,7 @@ def main():
     # provenance with a single literal. Absent file -> skipped, so the ingest is
     # unchanged until a harvest exists.
     hv = str(d.get("harvest_master_csv", "") or "")
-    if hv and Path(hv).exists():
+    if hv and Path(hv).is_file():
         hrows, hrep = extract.from_harvest_csv(
             hv,
             types=tuple(d.get("standard_types", ("IC50", "Ki", "Kd"))),
@@ -132,7 +135,7 @@ def main():
         
         # TNK1 records
         act_map = {"KD": "Kd", "KI": "Ki", "IC50": "IC50"}
-        std_types = df_tnk1["activity_type"].fillna("IC50").map(act_map).fillna("IC50")
+        std_types = df_tnk1["activity_type"].astype("string").str.strip().str.upper().map(act_map).fillna("unknown")
         tnk1_formatted = pd.DataFrame({
             "inchikey_block1": df_tnk1["inchikey_block1"],
             "uniprot_id": df_tnk1["uniprot_id"],
@@ -140,7 +143,7 @@ def main():
             "smiles": df_tnk1["canonical_smiles"],
             "scaffold": df_tnk1["murcko_scaffold"],
             "pact": df_tnk1["pActivity"].astype(float),
-            "censored": df_tnk1["is_censored"].astype(int),
+            "censored": censor_flags(df_tnk1["is_censored"]),
             "n_rep": df_tnk1["n_replicates"].astype(int),
             "sigma_rep": df_tnk1["sigma_rep"].astype(float),
             "source": df_tnk1["primary_source"],
@@ -207,8 +210,8 @@ def main():
                 print(f"  {p.name} ({p.stat().st_size/1e6:.0f} MB)")
 
         for src_path in kinome_sources:
-            if not src_path.exists():
-                continue
+            if not src_path.is_file():
+                raise FileNotFoundError(f"Missing configured kinome source: {src_path}")
             import pyarrow.parquet as pq
 
             def _pick(cols, cands, what, required=True):
@@ -226,7 +229,7 @@ def main():
             c_uni  = _pick(schema, ["uniprot_accession", "uniprot_id", "uniprot", "target_uniprot"], "uniprot_id")
             c_smi  = _pick(schema, ["canonical_smiles", "std_smiles", "smiles"], "smiles")
             c_pact = _pick(schema, ["pActivity", "pact", "p_activity"], "pActivity")
-            c_cens = _pick(schema, ["is_censored", "censored"], "censored", required=False)
+            c_cens = _pick(schema, ["is_censored", "censored"], "censored")
             c_type = _pick(schema, ["standard_type", "activity_type", "assay_type"], "standard_type", required=False)
             c_nrep = _pick(schema, ["n_replicates", "n_rep"], "n_replicates", required=False)
             c_srep = _pick(schema, ["sigma_rep", "sigma_replicate"], "sigma_rep", required=False)
@@ -282,17 +285,17 @@ def main():
 
             def _num(col, default, dtype):
                 if col is None:
-                    return np.array(default, dtype=dtype)
+                    return np.full(len(df_mt), default, dtype=dtype)
                 return pd.to_numeric(df_mt[col], errors="coerce").fillna(default).astype(dtype).values
 
             mt_formatted = pd.DataFrame({
                 "inchikey_block1": keys14.values,
                 "uniprot_id": pd.Categorical(df_mt[c_uni]),
-                "standard_type": (pd.Categorical(df_mt[c_type]) if c_type else "IC50"),
+                "standard_type": (pd.Categorical(df_mt[c_type]) if c_type else "unknown"),
                 "smiles": df_mt[c_smi].values,
                 "scaffold": mt_scafs,
                 "pact": pact.astype("float32").values,
-                "censored": _num(c_cens, 0, "int8"),
+                "censored": censor_flags(df_mt[c_cens]).to_numpy(),
                 "n_rep": _num(c_nrep, 1, "int16"),
                 "sigma_rep": _num(c_srep, 0.0, "float32"),
                 "source": (pd.Categorical(df_mt[c_src]) if c_src else "kinome"),
@@ -346,6 +349,10 @@ def main():
               f"(inchikey/uniprot/smiles) or non-finite pact")
         final = final[~blank]
 
+    # Normalize case before deduplication without collapsing source-specific suffixes.
+    labels = final["standard_type"].astype("string").str.strip().fillna("unknown")
+    canonical = {s.upper(): s for s in activity.DOSE_RESPONSE_TYPES}
+    final["standard_type"] = labels.str.upper().map(canonical).fillna(labels).replace("", "unknown")
     key = ["inchikey_block1", "uniprot_id", "standard_type"]
     n_pre_dedupe = len(final)
     order = pd.DataFrame({
@@ -376,6 +383,11 @@ def main():
 
     target_parquet = proc / f"kinome_long_{a.version}.parquet"
     sha_sidecar = Path(str(target_parquet) + ".sha256")
+    split_file = proc / f"splits_{a.version}.json"
+    if not a.force and not target_parquet.exists() and (split_file.exists() or sha_sidecar.exists()):
+        raise FileExistsError("Partial frozen dataset exists. Use a new version or explicitly replace it.")
+    spl = sp.build_tnk1_splits(final, cfg["targets"]["tnk1"], cfg["splits"]["tnk1_test_frac"],
+                               cfg["splits"]["n_outer"], cfg["splits"]["n_inner"], cfg["splits"]["seed"])
 
     # `save_locked` exists to make this artifact immutable: it raises FileExistsError so a
     # re-run cannot quietly replace the table that published results were computed from.
@@ -396,20 +408,21 @@ def main():
         old = sha_sidecar.read_text().strip() if sha_sidecar.exists() else "<no sidecar>"
         print(f"[stage1] --force: replacing frozen {target_parquet.name}")
         print(f"[stage1]   previous sha256: {old}")
-        target_parquet.unlink()
-        if sha_sidecar.exists():
-            sha_sidecar.unlink()
-
-    sha = save_locked(final, target_parquet)
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory(dir=proc) as folder:
+        tmp = Path(folder) / target_parquet.name
+        sha = save_locked(final, tmp)
+        spl["dataset_sha256"] = sha
+        staged_split = Path(folder) / split_file.name
+        staged_split.write_text(json.dumps(spl))
+        tmp.replace(target_parquet)
+        Path(str(tmp) + ".sha256").replace(sha_sidecar)
+        staged_split.replace(split_file)
     if a.force:
         print(f"[stage1]   new sha256:      {sha}")
         print(f"[stage1]   every artifact derived from the previous table is now STALE; "
               f"re-run stages 2-8 or restore the old table.")
 
-    spl = sp.build_tnk1_splits(final, cfg["targets"]["tnk1"], cfg["splits"]["tnk1_test_frac"],
-                               cfg["splits"]["n_outer"], cfg["splits"]["n_inner"], cfg["splits"]["seed"])
-    spl["dataset_sha256"] = sha
-    (proc / f"splits_{a.version}.json").write_text(json.dumps(spl))
     print("TNK1 compounds: dev", len(spl["dev_keys"]), "test", len(spl["test_keys"]), "| dataset sha256", sha)
 
 

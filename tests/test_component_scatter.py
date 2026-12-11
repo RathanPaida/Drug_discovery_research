@@ -1,4 +1,4 @@
-"""Regressions for defect 4.1 (RUN_REPORT_V3_HPC.md) — components computed and discarded.
+"""Regressions for defect 4.1 (docs/reports/RUN_REPORT_V3_HPC.md) — components computed and discarded.
 
 `Scorer.score` built an eight-key `comps` dict and then scattered it with
 `for c in self.components`, where `self.components` under the v2 reward is

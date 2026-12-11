@@ -3,9 +3,24 @@ Docking (hinge H-bond / clash check) is run by Team B on the exported shortlist.
 from __future__ import annotations
 import json
 import pandas as pd
+import numpy as np
+from ..utils.validation import flags
+
+
+def has_route_tree(routes):
+    """A label or a molecule alone is insufficient evidence for a nonzero-step route."""
+    if not isinstance(routes, list) or not routes or not all(isinstance(r, dict) for r in routes):
+        return False
+    children = routes[0].get("children")
+    return (isinstance(children, list) and bool(children)
+            and all(isinstance(r, dict) and isinstance(r.get("children"), list)
+                    and len(r["children"]) > 0 for r in children))
 
 
 def retro_screen(smiles: list[str], aizynth_config: str, max_steps=4, min_state_score=0.85, iterations=100):
+    if (type(max_steps) is not int or max_steps <= 0 or type(iterations) is not int
+            or iterations <= 0 or not 0 <= min_state_score <= 1):
+        raise ValueError("Invalid route-search thresholds")
     from aizynthfinder.aizynthfinder import AiZynthFinder
     f = AiZynthFinder(configfile=aizynth_config)
     f.stock.select("zinc"); f.expansion_policy.select("uspto"); f.filter_policy.select("uspto")
@@ -14,12 +29,20 @@ def retro_screen(smiles: list[str], aizynth_config: str, max_steps=4, min_state_
     for s in smiles:
         f.target_smiles = s; f.tree_search(); f.build_routes()
         st = f.extract_statistics()      # keys: is_solved, top_score, number_of_steps, ...
-        rows.append({"smiles": s, "is_solved": bool(st.get("is_solved", False)), "state_score": float(st.get("top_score", 0.0)),
-                     "n_steps": st.get("number_of_steps"),
-                     "routes_json": json.dumps(f.routes.dict_with_extra(include_scores=True, include_metadata=True)),
+        routes = f.routes.dict_with_extra(include_scores=True, include_metadata=True)
+        evidence = has_route_tree(routes)
+        rows.append({"smiles": s, "is_solved": st.get("is_solved", False),
+                     "state_score": st.get("top_score"), "n_steps": st.get("number_of_steps"),
+                     "routes_json": json.dumps(routes if evidence else [], allow_nan=False),
                      "route_method": "aizynthfinder", "stock_name": "zinc"})
-    df = pd.DataFrame(rows)
-    df["retro_ok"] = df.is_solved & (df.state_score >= min_state_score) & (df.n_steps.fillna(99) <= max_steps)
+    df = pd.DataFrame(rows, columns=["smiles", "is_solved", "state_score", "n_steps",
+                                     "routes_json", "route_method", "stock_name"])
+    df["is_solved"] = flags(df.is_solved)
+    for field in ("state_score", "n_steps"):
+        df[field] = pd.to_numeric(df[field], errors="coerce")
+    df["retro_ok"] = (df.is_solved & np.isfinite(df.state_score) & df.state_score.ge(min_state_score)
+                      & df.n_steps.between(1, max_steps) & df.n_steps.mod(1).eq(0)
+                      & df.routes_json.ne("[]"))
     return df
 
 
@@ -83,7 +106,7 @@ def brics_feasibility(smiles_list, max_fragments=5, max_fragment_mw=300.0):
 
 
 def retro_screen_or_fallback(smiles, aizynth_config, max_steps=4, min_state_score=0.85,
-                             iterations=100, allow_fallback=True):
+                             iterations=100, allow_fallback=False):
     """Run the real AiZynthFinder screen; fall back to BRICS only if explicitly allowed.
 
     Fails CLOSED by default in the sense that matters: if AiZynthFinder is unavailable and

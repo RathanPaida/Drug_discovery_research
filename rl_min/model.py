@@ -8,6 +8,7 @@ never shown, rather than re-ranking a list it was handed.
 """
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import torch
@@ -34,42 +35,40 @@ class SmilesRNN(nn.Module):
         return self.out(h), state
 
     # ------------------------------------------------------------------ likelihood
-    def nll(self, seqs: torch.Tensor) -> torch.Tensor:
-        """Negative log-likelihood per sequence, SUMMED over tokens (not averaged).
+    @staticmethod
+    def _log_probs(logits, temperature):
+        # The first two vocabulary entries are padding and the start symbol.
+        # Neither is an action. Use the same distribution for sampling and updates.
+        if not math.isfinite(temperature) or temperature <= 0:
+            raise ValueError("temperature must be finite and positive")
+        scaled = logits / temperature
+        scaled[..., :2] = -torch.inf
+        return F.log_softmax(scaled, dim=-1)
 
-        REINVENT's augmented likelihood adds `sigma * score` to a whole-sequence log
-        probability, so the two terms have to be on the same scale. Averaging here would
-        divide the likelihood by length while leaving sigma alone, which silently makes the
-        reward term length-dependent and biases the agent toward long SMILES.
-        """
-        inp, tgt = seqs[:, :-1], seqs[:, 1:]
-        logits, _ = self(inp)
-        lp = F.log_softmax(logits, dim=-1)
+    def nll(self, seqs: torch.Tensor, temperature: float = 1.0) -> torch.Tensor:
+        """Whole-sequence negative log likelihood, including the EOS action."""
+        return -self.token_logp(seqs, temperature)[0].sum(1)
+
+    def token_logp(self, seqs: torch.Tensor, temperature: float = 1.0):
+        chosen, mask, _ = self.token_distribution(seqs, temperature)
+        return chosen, mask
+
+    def token_distribution(self, seqs: torch.Tensor, temperature: float = 1.0):
+        """Return chosen log probabilities, mask and distribution over legal actions."""
+        tgt = seqs[:, 1:]
+        logits, _ = self(seqs[:, :-1])
+        lp = self._log_probs(logits, temperature)
         tok_lp = lp.gather(2, tgt.unsqueeze(2)).squeeze(2)
-        mask = (tgt != self.pad_id).float()
-        return -(tok_lp * mask).sum(1)
+        mask = tgt.ne(self.pad_id)
+        # Mask by selection. Multiplying log(0) at padding by zero produces NaN.
+        return tok_lp.masked_fill(~mask, 0.0), mask.float(), lp[..., 2:]
 
-    def token_logp(self, seqs: torch.Tensor):
-        """Per-TOKEN log-probabilities and their padding mask: `(tok_lp, mask)`, both (B, T-1).
-
-        `nll` above sums these, which is right for DAP's augmented likelihood but wrong
-        for anything that exponentiates a difference of log-probabilities. A PPO ratio
-        `exp(logP_new - logP_old)` and the k3 KL estimator `exp(d) - 1 - d` are both
-        defined on PER-TOKEN quantities: d is then a few hundredths of a nat. Fed the
-        token SUM instead, d is tens of nats, and `exp(d)` overflows -- the v3 campaign
-        logged a median ratio of 24.7 where PPO expects ~1.0 and a median KL of 42.6
-        where it expects ~0.01, so the clipping band [0.8, 1.2] was saturated on
-        essentially every step and the KL penalty supplied 85-100% of the loss.
-
-        Returning the token matrix lets a caller form those quantities at the scale they
-        were derived for. `(tok_lp * mask).sum(1)` reproduces `-nll(seqs)` exactly.
-        """
-        inp, tgt = seqs[:, :-1], seqs[:, 1:]
-        logits, _ = self(inp)
-        lp = F.log_softmax(logits, dim=-1)
-        tok_lp = lp.gather(2, tgt.unsqueeze(2)).squeeze(2)
-        mask = (tgt != self.pad_id).float()
-        return tok_lp * mask, mask
+    def check_vocab(self, vocab):
+        if (self.vocab_size != len(vocab) or self.pad_id != vocab.pad
+                or (vocab.pad, vocab.bos, vocab.eos) != (0, 1, 2)):
+            raise ValueError("Checkpoint and vocabulary disagree")
+        if getattr(self, "_tokens", None) is not None and self._tokens != vocab.itos:
+            raise ValueError("Vocabulary token order differs from the checkpoint")
 
     # ------------------------------------------------------------------ sampling
     @torch.no_grad()
@@ -77,7 +76,17 @@ class SmilesRNN(nn.Module):
                     temperature: float = 1.0):
         """Returns (seqs, nll). Sampling is on-policy: these are the actions the agent is
         graded on, so they must come from the agent's own current distribution."""
-        self.eval()
+        self.check_vocab(vocab)
+        if n < 1 or max_len < 1:
+            raise ValueError("sample size and sequence length must be positive")
+        was_training = self.training
+        try:
+            self.eval()
+            return self._sample(vocab, n, max_len, device, temperature)
+        finally:
+            self.train(was_training)
+
+    def _sample(self, vocab, n, max_len, device, temperature):
         x = torch.full((n, 1), vocab.bos, dtype=torch.long, device=device)
         state = None
         done = torch.zeros(n, dtype=torch.bool, device=device)
@@ -85,8 +94,7 @@ class SmilesRNN(nn.Module):
         seqs = [x]
         for _ in range(max_len):
             logits, state = self(x, state)
-            logits = logits[:, -1, :] / max(temperature, 1e-6)
-            lp = F.log_softmax(logits, dim=-1)
+            lp = self._log_probs(logits[:, -1, :], temperature)
             nxt = torch.multinomial(lp.exp(), 1)                   # (n,1)
             step_nll = -lp.gather(1, nxt).squeeze(1)
             # A finished sequence contributes nothing further: without this mask the padding
@@ -102,14 +110,21 @@ class SmilesRNN(nn.Module):
         return torch.cat(seqs, dim=1), nll
 
     # ------------------------------------------------------------------ persistence
-    def save(self, path) -> None:
-        torch.save({"cfg": self.cfg, "state": self.state_dict()}, path)
+    def save(self, path, vocab=None) -> None:
+        if vocab is not None:
+            self.check_vocab(vocab)
+        path = Path(path)
+        temp = path.with_suffix(path.suffix + ".partial")
+        torch.save({"cfg": self.cfg, "state": self.state_dict(),
+                    "tokens": vocab.itos if vocab is not None else getattr(self, "_tokens", None)}, temp)
+        temp.replace(path)
 
     @classmethod
     def load(cls, path, device="cpu") -> "SmilesRNN":
-        blob = torch.load(path, map_location=device, weights_only=False)
+        blob = torch.load(path, map_location="cpu", weights_only=True)
         m = cls(**blob["cfg"])
         m.load_state_dict(blob["state"])
+        m._tokens = blob.get("tokens")
         return m.to(device)
 
 

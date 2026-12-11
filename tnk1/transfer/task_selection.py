@@ -70,7 +70,9 @@ def activity_correlation(df, target: str, min_overlap: int = 10,
     target's is a perfectly good donor.
     """
     from scipy import stats
-    d = df
+    if min_overlap < 2:
+        raise ValueError("min_overlap must be at least 2")
+    d = df[np.isfinite(df[val_col])]
     if censored_col in d.columns:
         d = d[d[censored_col] == 0]
     tgt = d[d[uniprot_col] == target]
@@ -103,7 +105,9 @@ def by_activity_correlation(corr: dict[str, dict], k: int | None = None,
              if c["n_overlap"] >= min_overlap
              and (min_rho is None or c["rho"] >= min_rho)]
     items.sort(key=lambda t: -t[1])
-    return [u for u, _ in items[:k]] if k else [u for u, _ in items]
+    if k is not None and k < 0:
+        raise ValueError("k must be nonnegative")
+    return [u for u, _ in items[:k]]
 
 
 def by_leave_one_in(donors, score_fn, baseline: float | None = None,

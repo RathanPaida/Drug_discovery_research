@@ -17,7 +17,7 @@ hours in, silently, and could not be resumed except by hand.
 Each stage here declares its `needs` (artifacts that must already exist) and `makes`
 (artifacts it must produce). The runner refuses to start a stage whose inputs are missing,
 and treats "the command exited 0 but the output is absent" as a failure -- that is the
-exact shape of the Stage-7 defect in CHANGES_V2.md, where an unparseable TOML meant
+exact shape of the Stage-7 defect in docs/archive/CHANGES_V2.md, where an unparseable TOML meant
 REINVENT never ran while the pipeline log recorded a successful 0.1-minute stage.
 
 State lives in `<runs>/pipeline/state.json`, so a re-run skips completed stages and
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import hashlib
 import os
 import shlex
 import subprocess
@@ -37,7 +38,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from tnk1.utils.common import git_hash, load_config, sha256_file  # noqa: E402
+from tnk1.utils.common import git_hash, load_config, sha256_file, write_json_atomic  # noqa: E402
 from tnk1.utils.paths import repo_root  # noqa: E402
 
 PY = sys.executable
@@ -99,29 +100,45 @@ class Stage:
 def build_plan(version: str, device: str, cycle: int, skip_retro: bool,
                allow_small_pool: bool = False,
                zoo_tag: str = "core", zoo_repeats: int = 10, rl_algo: str = "dap",
-               stack_metric: str = "spearman",
-               sample_seed: int | None = None) -> list[Stage]:
+               stack_metric: str | None = None,
+               sample_seed: int | None = None, critic_backend: str = 'ensemble') -> list[Stage]:
     S = lambda *a: [str(x) for x in a]
     stage3 = "scripts/run_stage3_transfer.py"
     stage4 = "scripts/run_stage4_uq.py"
     stage5 = "scripts/run_stage5_selectivity_admet.py"
-    return [
+    from rl_min.algos import ALGOS
+    if rl_algo not in ALGOS:
+        raise ValueError(f"Unknown RL algorithm: {rl_algo}")
+    agent_dir = "{runs}/rl_min" if rl_algo == "dap" else f"{{runs}}/rl_{rl_algo}"
+    prior_files = ["{proc}/rl_min/prior.pt", "{proc}/rl_min/vocab.txt", "{proc}/rl_min/prior_qc.json"]
+    scoring_files = ["{proc}/kinome_long_{ver}.parquet", "{proc}/kinome_long_{ver}.parquet.sha256",
+                     "{proc}/splits_{ver}.json", "{proc}/admet_bundles.pt"]
+    if critic_backend == "ensemble":
+        scoring_files.extend(["{proc}/ensemble", "{proc}/calibrator.pkl", "{proc}/ad.pkl",
+                              "{proc}/kinase_store.npz"])
+    elif critic_backend in ("selected", "zoo", "zoo_stack"):
+        scoring_files.append(f"{{proc}}/{critic_backend}_bundle.pkl")
+    else:
+        raise ValueError(f"Unknown critic backend: {critic_backend}")
+    plan = [
         Stage("preflight", S(PY, "scripts/run_stage0_check.py", "--version", version, "--strict"),
               note="environment, determinism, feature-store sha256, ADMET endpoint contract"),
 
         Stage("data", S(PY, "scripts/run_stage1_data.py", "--version", version),
-              makes=["{proc}/kinome_long_{ver}.parquet", "{proc}/splits_{ver}.json"],
+              makes=["{proc}/kinome_long_{ver}.parquet", "{proc}/kinome_long_{ver}.parquet.sha256",
+                     "{proc}/splits_{ver}.json"],
               note="extract -> standardize -> pActivity -> measurability filter -> freeze splits"),
 
         Stage("baselines", S(PY, "scripts/run_stage2_baselines.py", "--version", version),
               needs=["{proc}/kinome_long_{ver}.parquet", "{proc}/splits_{ver}.json"],
-              makes=["{runs}/stage2_baselines.csv"],
-              note="kNN / RF / XGB / TanimotoGP under nested scaffold CV"),
+              makes=["{runs}/stage2_baselines.csv", "{runs}/stage2_baselines_folds.csv",
+                     "{runs}/stage2_baselines_oof.csv", "{runs}/stage2_baselines.json"],
+              note="baseline library under nested development scaffold CV"),
 
         Stage("store", S(PY, stage3, "store", "--device", device, "--version", version),
               needs=["{proc}/kinome_long_{ver}.parquet"],
               makes=["{proc}/kinase_store.npz"], gpu=True, version_independent=True,
-              note="ESM-2 650M pocket embeddings + KLIFS similarity -> kinase store"),
+              note="build kinase store from KLIFS and available domain sequences"),
 
         Stage("pretrain", S(PY, stage3, "pretrain", "--device", device, "--version", version),
               needs=["{proc}/kinome_long_{ver}.parquet"],
@@ -135,23 +152,24 @@ def build_plan(version: str, device: str, cycle: int, skip_retro: bool,
 
         Stage("ablate", S(PY, stage3, "ablate", "--device", device, "--version", version),
               needs=["{proc}/kinase_store.npz"],
-              makes=["{runs}/stage3_ablation.csv"], gpu=True, optional=True,
+              makes=["{runs}/stage3_ablation.csv", "{runs}/stage3_ablation_raw.csv"], gpu=True, optional=True,
               note="A0-A7 ladder x 5 seeds: does the transfer stack beat a scratch D-MPNN?"),
 
         Stage("ens", S(PY, stage4, "train", "--device", device, "--version", version),
-              needs=["{proc}/kinase_store.npz", "{proc}/kinome_long_{ver}.parquet"],
-              makes=["{proc}/ensemble"], gpu=True,
+              needs=["{proc}/kinase_store.npz", "{proc}/kinome_long_{ver}.parquet", "{proc}/splits_{ver}.json"],
+              makes=["{proc}/ensemble", "{proc}/ensemble/manifest.json"], gpu=True,
               note="heteroscedastic deep ensemble, one fine-tune per member"),
 
         Stage("oof", S(PY, stage4, "oof", "--device", device, "--version", version),
-              needs=["{proc}/ensemble"],
-              makes=["{runs}/stage4_oof_predictions.csv"], gpu=True,
+              needs=["{proc}/kinase_store.npz", "{proc}/kinome_long_{ver}.parquet", "{proc}/splits_{ver}.json"],
+              makes=["{runs}/stage4_oof_predictions.csv", "{runs}/stage4_oof_predictions.json"], gpu=True,
               note="out-of-fold predictions for the calibrator"),
 
         Stage("calibrate", S(PY, stage4, "calibrate", "--device", device, "--version", version),
-              needs=["{runs}/stage4_oof_predictions.csv"],
+              needs=["{runs}/stage4_oof_predictions.csv", "{runs}/stage4_oof_predictions.json",
+                     "{proc}/ensemble", "{proc}/kinase_store.npz", "{proc}/splits_{ver}.json"],
               makes=["{proc}/calibrator.pkl", "{proc}/ad.pkl"], gpu=True,
-              note="variance temperature + split-conformal quantile + applicability domain"),
+              note="empirical OOF calibration by scaffold + applicability domain"),
 
         Stage("compare", S(PY, stage4, "compare", "--device", device, "--version", version),
               needs=["{proc}/ensemble", "{proc}/calibrator.pkl"],
@@ -159,14 +177,16 @@ def build_plan(version: str, device: str, cycle: int, skip_retro: bool,
               note="ensemble vs MC-dropout vs calibrated, on the held-out test fold"),
 
         Stage("critic", S(PY, "scripts/compare_critic.py", "--version", version),
-              needs=["{runs}/stage4_oof_predictions.csv"],
-              makes=["{runs}/critic_comparison.csv"],
-              note="paired RF/XGB/kNN vs the deep ensemble over the 5 outer folds -- "
-                   "is the RL critic actually the best model?"),
+              needs=["{runs}/stage4_oof_predictions.csv", "{runs}/stage4_oof_predictions.json",
+                     "{runs}/stage2_baselines_oof.csv", "{runs}/stage2_baselines.json",
+                     "{proc}/splits_{ver}.json", "{proc}/kinase_store.npz"],
+              makes=["{runs}/critic_comparison.csv", "{runs}/critic_comparison.json",
+                     "{runs}/critic_comparison_per_row.csv"],
+              note="paired development comparison of the baseline library and neural ensemble"),
 
         Stage("admet", S(PY, stage5, "admet", "--device", device, "--version", version),
               needs=["{proc}/kinome_long_{ver}.parquet"],
-              makes=["{proc}/admet_bundles.pt", "{proc}/desc_scaler.pkl"], gpu=True,
+              makes=["{proc}/admet_bundles.pt", "{runs}/stage5_admet_metrics.json"], gpu=True,
               note="7 TDC endpoints, 5-member D-MPNN ensemble each"),
 
         Stage("selectivity", S(PY, stage5, "selectivity", "--device", device, "--version", version),
@@ -175,109 +195,90 @@ def build_plan(version: str, device: str, cycle: int, skip_retro: bool,
               note="ensemble-propagated off-target margins + pan-kinase control check"),
 
         # ---- the model zoo and the stacked critic (Cycle-03 additions) ---------------
-        # `zoo` is CPU-only and embarrassingly cheap next to the GPU stages: ~26 models x
-        # nested CV on 172 molecules. It is on the critical path to a defensible critic,
-        # because `stack` consumes its out-of-fold matrix and the RL stages can then use
-        # the result instead of the deep ensemble that lost the paired comparison.
+        # Benchmark the larger library separately from prespecified model selection.
         Stage("zoo", S(PY, "scripts/run_stage2b_zoo.py", "--version", version,
                        "--tag", zoo_tag, "--repeats", zoo_repeats),
               needs=["{proc}/kinome_long_{ver}.parquet", "{proc}/splits_{ver}.json"],
-              makes=["{runs}/stage2b_zoo_summary.csv", "{runs}/stage2b_zoo_oof.csv"],
+              makes=["{runs}/stage2b_zoo_summary.csv", "{runs}/stage2b_zoo_oof.csv",
+                     "{runs}/stage2b_zoo_folds.csv", "{runs}/stage2b_zoo.json"],
               note="nested-CV benchmark of every registered base model x representation"),
 
-        # `stack` needs `oof` only to include the deep ensemble as a candidate; it runs
-        # without it and says so. Declared as a need anyway so the orchestrator orders the
-        # two correctly when both are in the plan.
+        # All base fitting is nested; neither global zoo nor neural OOF is reused.
         Stage("stack", S(PY, "scripts/run_stage4b_stack.py", "--version", version,
-                         "--metric", stack_metric),
-              needs=["{runs}/stage2b_zoo_oof.csv"],
-              makes=["{runs}/stage4b_stack.json", "{proc}/stack.pkl"],
-              note="discrete super learner over the zoo + the deep ensemble"),
+                         *(["--metric", stack_metric] if stack_metric else [])),
+              needs=["{proc}/kinome_long_{ver}.parquet", "{proc}/splits_{ver}.json"],
+              makes=["{runs}/stage4b_stack.json", "{runs}/stage4b_stack_oof.csv", "{proc}/stack.pkl"],
+              note="fully nested scaffold evaluation of the classical selection procedure"),
+
+        Stage("retrieval", S(PY, "scripts/run_screening_benchmark.py", "--version", version),
+              needs=["{runs}/stage2_baselines_oof.csv", "{runs}/stage2_baselines.json",
+                     "{runs}/stage4_oof_predictions.csv", "{runs}/stage4_oof_predictions.json",
+                     "{runs}/stage4b_stack_oof.csv", "{runs}/stage4b_stack.json",
+                     "{proc}/kinase_store.npz"],
+              makes=["{runs}/screening_benchmark.json", "{runs}/screening_benchmark_rows.csv"],
+              note="early retrieval of exact development IC50 and Kd observations on held-out scaffolds"),
 
         # Task selection is CPU-only, takes seconds, and its answer changes what the
         # kinome stage should be pretrained ON -- so it is a separate, cheap stage rather
         # than part of the expensive ladder.
         Stage("taskselect", S(PY, "scripts/run_stage3b_transfer.py", "--version", version,
                               "--task-selection-only"),
-              needs=["{proc}/kinome_long_{ver}.parquet"],
+              needs=["{proc}/kinome_long_{ver}.parquet", "{proc}/splits_{ver}.json"],
               makes=["{runs}/stage3b_transfer_task_selection.csv"],
               note="per-donor-kinase SAR correlation with TNK1: which of the 491 help"),
 
         Stage("transfer", S(PY, "scripts/run_stage3b_transfer.py", "--version", version,
                             "--device", device),
-              needs=["{proc}/kinome_long_{ver}.parquet", "{proc}/kinase_store.npz"],
-              makes=["{runs}/stage3b_transfer.csv"], gpu=True, optional=True,
+              needs=["{proc}/kinome_long_{ver}.parquet", "{proc}/kinase_store.npz", "{proc}/splits_{ver}.json"],
+              makes=["{runs}/stage3b_transfer.csv", "{runs}/stage3b_transfer.json"], gpu=True, optional=True,
               note="fine-tuning strategy ladder: LP-FT, surgical, gradual, SWA, mixout"),
 
         Stage("prior", S(PY, "-m", "rl_min.train_prior", "--device", device),
-              makes=["{proc}/rl_min/prior.pt"], gpu=True, version_independent=True,
-              note="maximum-likelihood SMILES prior on the 788k corpus (the RL anchor)"),
+              makes=prior_files, gpu=True, version_independent=True,
+              note="train and quality-check the SMILES prior"),
 
-        # `--algo` defaults to dap, so a bare `--only rl` reproduces the v3 run exactly.
-        # `--out` carries the algorithm name whenever it is NOT dap, so a comparison run
-        # cannot overwrite the incumbent's artifacts -- and so `runs/rl_min/` keeps
-        # meaning "the DAP run of record".
         Stage("rl", S(PY, "-m", "rl_min.run_rl", "--scorer", "pipeline",
-                      "--algo", rl_algo,
-                      "--prior", "{proc}/rl_min/prior.pt",
-                      "--vocab", "{proc}/rl_min/vocab.txt",
-                      *([] if rl_algo == "dap" else ["--out", f"{{runs}}/rl_{rl_algo}"]),
-                      "--version", version, "--device", device),
-              needs=["{proc}/rl_min/prior.pt", "{proc}/ensemble", "{proc}/calibrator.pkl",
-                     "{proc}/ad.pkl", "{proc}/admet_bundles.pt"],
-              makes=(["{runs}/rl_min/agent.pt", "{runs}/rl_min/history.csv"]
-                     if rl_algo == "dap"
-                     else [f"{{runs}}/rl_{rl_algo}/agent.pt",
-                           f"{{runs}}/rl_{rl_algo}/history.csv"]),
+                      "--algo", rl_algo, "--prior", prior_files[0], "--vocab", prior_files[1],
+                      "--out", agent_dir, "--version", version, "--device", device),
+              needs=prior_files + scoring_files,
+              makes=[f"{agent_dir}/{name}" for name in ("agent.pt", "history.csv", "meta.json",
+                                                        "best_molecules.csv", "baseline.json")],
               gpu=True, pkey=f"rl:{rl_algo}",
-              note=f"{rl_algo} policy optimisation against the PRODUCTION reward"),
+              note=f"{rl_algo} policy optimisation and fixed-reward evaluation"),
 
         Stage("cycle", S(PY, "scripts/run_stage8_cycle.py", "prepare", "--cycle", cycle,
                          "--device", device, "--version", version,
-                         # run_stage8_cycle.py defaults --sample-seed to --cycle, which is
-                         # fine for one run and wrong for a comparison. Running the eight
-                         # RL objectives through the staged chain needs a distinct --cycle
-                         # each, or they all write runs/cycle_02 and overwrite one another;
-                         # that would also hand each objective a different pool-sampling
-                         # seed, so a difference between two objectives could be sampling
-                         # noise rather than the policy. Pinning the seed here keeps the
-                         # only difference between the eight runs the thing under test.
                          *(["--sample-seed", sample_seed] if sample_seed is not None else []),
                          *(["--skip-retro"] if skip_retro else []),
-                         # A COLLAPSED AGENT CANNOT FILL THE POOL. Stage 8 wants
-                         # al.pool_size unique SMILES and fails closed below that, which
-                         # is right: a survival rate over a starved pool is not the rate
-                         # it claims to be. But `ahc` on the v3 campaign could supply only
-                         # 162,587 of 200,000 unique molecules out of 803k draws (a 20%
-                         # unique rate against ppo's 100%), because it had collapsed --
-                         # its novel_frac fell from 0.999 to 0.377 over the run. So the
-                         # cycle produced NOTHING for one of only two objectives that
-                         # learned, and the shortfall had no route through this entry
-                         # point to be accepted deliberately. Forcing 200k by sampling
-                         # several times longer would just hide the collapse behind a
-                         # bigger budget; accepting 162,587 and SAYING SO is the honest
-                         # option, and the stage logs it loudly either way.
                          *(["--allow-small-pool"] if allow_small_pool else []),
-                         # The pool is sampled from the trained agent, which is what
-                         # `al.pool_size` has always claimed. Passing only --rl-csv fed
-                         # Stage 8 the top-100 replay buffer, so the funnel was starved by
-                         # three orders of magnitude before any filter ran.
-                         "--agent", ("{runs}/rl_min/agent.pt" if rl_algo == "dap" else f"{{runs}}/rl_{rl_algo}/agent.pt"),
-                         "--vocab", "{proc}/rl_min/vocab.txt",
-                         "--rl-csv", ("{runs}/rl_min/best_molecules.csv" if rl_algo == "dap" else f"{{runs}}/rl_{rl_algo}/best_molecules.csv")),
-              needs=[("{runs}/rl_min/agent.pt" if rl_algo == "dap" else f"{{runs}}/rl_{rl_algo}/agent.pt"), "{proc}/rl_min/vocab.txt", "{proc}/ensemble"],
-              makes=["{runs}/cycle_{cyc:02d}/candidates_pre_docking.csv"], gpu=True,
-              optional=True, pkey=f"cycle:{cycle}",
-              note="pool -> hard gate -> dual-model audit -> Pareto -> docking request"),
+                         "--agent", f"{agent_dir}/agent.pt", "--vocab", prior_files[1]),
+              needs=[f"{agent_dir}/agent.pt", f"{agent_dir}/meta.json", prior_files[1]] + scoring_files,
+              makes=["{runs}/cycle_{cyc:02d}/candidates_pre_docking.csv",
+                     "{runs}/cycle_{cyc:02d}/funnel.json", "{runs}/cycle_{cyc:02d}/docking_request.csv"],
+              gpu=True, optional=True, pkey=f"cycle:{cycle}",
+              note="sample the verified agent, apply filters and audit the candidate pool"),
 
         Stage("report", S(PY, "scripts/run_stage9_report.py"),
-              optional=True,
+              optional=False,
               note="prospective hit rates from wet-lab returns (no-op until Team B reports)"),
     ]
+    if critic_backend != 'ensemble':
+        bundle = f'{{proc}}/{critic_backend}_bundle.pkl'
+        export = Stage('export', S(PY, 'scripts/export_selected_predictor.py', '--version', version,
+                                  '--backend', critic_backend),
+                       needs=['{proc}/kinome_long_{ver}.parquet', '{proc}/splits_{ver}.json'],
+                       makes=[bundle], note='fit critic with held-out calibration and matching applicability')
+        plan.insert(next(i for i, s in enumerate(plan) if s.name == 'rl'), export)
+    return plan
 
 
 def expand(p: str, ctx: dict) -> Path:
-    return Path(p.format(**ctx))
+    import re
+    # Substitute only pipeline tokens; literal braces occur in Windows sandbox paths.
+    def replace(match):
+        key, spec = match.group(1), match.group(2)
+        return format(ctx[key], spec[1:] if spec else '')
+    return Path(re.sub(r'\{(proc|runs|ver|cyc)(:[^}]+)?\}', replace, p))
 
 
 def dataset_fingerprint(proc: Path, version: str) -> str:
@@ -299,11 +300,13 @@ def dataset_fingerprint(proc: Path, version: str) -> str:
 
 
 def stage_is_current(state: dict, name: str, version: str, fp: str,
-                     version_independent: bool = False) -> tuple[bool, str]:
+                     version_independent: bool = False, execution_sha256=None) -> tuple[bool, str]:
     """Has this stage already run against THIS version and THIS dataset fingerprint?"""
     rec = state.get(name)
     if not rec:
         return False, "no provenance record"
+    if execution_sha256 is not None and rec.get('execution_sha256') != execution_sha256:
+        return False, 'code, config, command, inputs or saved outputs changed'
     if version_independent:
         return True, "current (output does not depend on the dataset version)"
     if rec.get("version") != version:
@@ -312,6 +315,24 @@ def stage_is_current(state: dict, name: str, version: str, fp: str,
         return False, (f"built from dataset {rec['dataset_sha256'][:12]}..., "
                        f"current is {fp[:12]}...")
     return True, "current"
+
+
+def execution_fingerprint(root, cfg, stage, ctx):
+    """Bind a completed run to code, inputs and the exact output files it saved."""
+    h = hashlib.sha256(json.dumps(cfg, sort_keys=True, default=str).encode())
+    h.update(json.dumps(stage.argv).encode())
+    for folder in ('tnk1', 'rl_min', 'scripts'):
+        for p in sorted((Path(root) / folder).rglob('*.py')):
+            h.update(p.relative_to(root).as_posix().encode())
+            h.update(p.read_bytes())
+    for need in (*stage.needs, *stage.makes):
+        p = expand(need, ctx)
+        h.update(str(p).encode())
+        files = sorted(f for f in p.rglob('*') if f.is_file()) if p.is_dir() else [p]
+        for f in files:
+            h.update(str(f).encode())
+            h.update(sha256_file(f).encode() if f.is_file() else b'MISSING')
+    return h.hexdigest()
 
 
 def input_versions(plan, state, stage, ctx) -> dict:
@@ -392,8 +413,11 @@ def main(argv=None) -> int:
                     help="re-run stages whose outputs already exist")
     ap.add_argument("--keep-going", action="store_true",
                     help="continue after a required stage fails (default: stop)")
-    ap.add_argument("--skip-retro", action="store_true", default=True,
-                    help="bypass AiZynthFinder in stage 8 (its model files are not shipped)")
+    routes = ap.add_mutually_exclusive_group()
+    routes.add_argument("--skip-retro", action="store_true", default=True,
+                        help="bypass AiZynthFinder in the standalone cycle (default)")
+    routes.add_argument("--with-retro", dest="skip_retro", action="store_false",
+                        help="require route screening using configs/aizynth.yml")
     ap.add_argument("--assume-current", action="store_true",
                     help="adopt existing outputs whose provenance does not match this "
                          "version/dataset instead of rebuilding them")
@@ -412,16 +436,14 @@ def main(argv=None) -> int:
     ap.add_argument("--zoo-tag", default="all",
                     help="`zoo` stage: which shortlist to benchmark (core|slow|probe)")
     ap.add_argument("--zoo-repeats", type=int, default=10,
-                    help="`zoo` stage: repeated-CV repeats. 10 gives 50 fold scores, which "
-                         "is the minimum for a paired test that can reach p < 0.05; "
-                         "1 reuses only the frozen splits")
-    ap.add_argument("--stack-metric", default="spearman",
+                    help="`zoo` stage: repeated-CV repeats; correlated folds are not "
+                         "independent datasets. 1 reuses only the frozen splits")
+    ap.add_argument("--stack-metric", default=None,
                     choices=["rmse", "mae", "spearman"],
-                    help="`stack` stage: the CV risk the discrete super learner minimises")
-    ap.add_argument("--rl-algo", default="dap",
-                    help="`rl` stage: policy-optimisation objective "
-                         "(dap|ahc|ppo|grpo|rloo|gflownet). Anything but dap writes to "
-                         "runs/rl_<algo>/ so the DAP run of record is never overwritten")
+                    help="evaluation-only metric override; defaults to critic.selection_metric")
+    from rl_min.algos import ALGOS
+    ap.add_argument("--rl-algo", choices=ALGOS, default=None,
+                    help="Policy objective. Defaults to rl.strategy in the selected configuration.")
     ap.add_argument("--timeout", type=float, default=None,
                     help="per-stage timeout in seconds (default: none)")
     a = ap.parse_args(argv)
@@ -435,14 +457,32 @@ def main(argv=None) -> int:
     plan = build_plan(a.version, a.device, a.cycle, a.skip_retro,
                       allow_small_pool=a.allow_small_pool,
                       zoo_tag=a.zoo_tag, zoo_repeats=a.zoo_repeats,
-                      rl_algo=a.rl_algo, stack_metric=a.stack_metric,
-                      sample_seed=a.sample_seed)
-    # The `data` stage is SELF-CERTIFYING: its output carries a .sha256 sidecar written by
-    # `save_locked`, and that digest is the very fingerprint downstream stages are compared
-    # against. If the table verifies, the stage is current by definition -- no state record
-    # needed. Seeding it here means a table built by running Stage 1 directly (rather than
-    # through this runner) is not reported as stale.
-    _seed_data_provenance = None
+                      rl_algo=a.rl_algo or cfg.get("rl", {}).get("strategy", "dap"), stack_metric=a.stack_metric,
+                      sample_seed=a.sample_seed,
+                      critic_backend=cfg.get('critic', {}).get('backend', 'ensemble'))
+    for stage in plan:
+        if stage.name == "prior" and cfg.get("rl_min", {}).get("corpus"):
+            from tnk1.utils.paths import feature_file
+            stage.needs.append(str(feature_file(cfg["rl_min"]["corpus"])))
+        if stage.name == "selectivity":
+            stage.needs.append(str(Path(cfg["paths"]["raw"]) / "reference_panel.csv"))
+        if stage.name == "admet":
+            from tnk1.utils.paths import feature_file
+            local = Path(feature_file("admet_7endpoints.parquet"))
+            if local.is_file():  # Otherwise train_endpoint uses the TDC fallback.
+                stage.needs.append(str(local))
+        if stage.name == "cycle" and "--skip-retro" not in stage.argv:
+            stage.needs.append(str(root / "configs" / "aizynth.yml"))
+        if stage.name == "store" and cfg.get("data", {}).get("kinase_table"):
+            stage.needs.append(cfg["data"]["kinase_table"])
+        if stage.name in {"ablate", "lambda", "ens", "oof", "transfer", "calibrate", "compare", "critic", "retrieval", "selectivity"}:
+            for need in ("{proc}/splits_{ver}.json", "{proc}/kinome_long_{ver}.parquet"):
+                if need not in stage.needs:
+                    stage.needs.append(need)
+            if cfg.get("data", {}).get("allow_transductive_ssl", False):
+                stage.needs.append("{proc}/ssl_encoder.pt")
+    # Keep all producer declarations for version checks even on single-stage Slurm jobs.
+    producer_plan = plan
     names = [s.name for s in plan]
 
     # stage selection
@@ -451,6 +491,8 @@ def main(argv=None) -> int:
         if unknown:
             raise SystemExit(f"unknown stage(s) {unknown}; known: {names}")
         plan = [s for s in plan if s.name in a.only]
+        for s in plan:
+            s.optional = False  # Explicitly requested stages must propagate failures.
     else:
         if a.from_stage:
             if a.from_stage not in names:
@@ -464,12 +506,13 @@ def main(argv=None) -> int:
     plan = [s for s in plan if s.name not in set(a.skip)]
 
     state_dir = runs / "pipeline"
-    state_dir.mkdir(parents=True, exist_ok=True)
+    if not a.plan:
+        state_dir.mkdir(parents=True, exist_ok=True)
     state_p = state_dir / "state.json"
     state = json.loads(state_p.read_text()) if state_p.exists() else {}
 
-    # see the note next to `_seed_data_provenance`
-    if fp and "data" not in state:
+    # Explicit stage runs may use a pre-frozen dataset from the deployment archive.
+    if not a.plan and fp and "data" not in state:
         tbl = proc / f"kinome_long_{a.version}.parquet"
         if artifact_ok(tbl) and artifact_ok(proc / f"splits_{a.version}.json"):
             try:
@@ -477,7 +520,7 @@ def main(argv=None) -> int:
                 verify_locked(tbl)
                 state["data"] = {"version": a.version, "dataset_sha256": fp,
                                  "at": "self-certified via .sha256 sidecar"}
-                state_p.write_text(json.dumps(state, indent=2))
+                write_json_atomic(state_p, state)
             except Exception as e:
                 print(f"[data] sidecar does NOT verify ({type(e).__name__}: {e}); "
                       f"treating the table as stale")
@@ -490,7 +533,8 @@ def main(argv=None) -> int:
         for s in plan:
             present = all(artifact_ok(expand(m, ctx)) for m in s.makes) if s.makes else False
             cur, why = stage_is_current(state, s.key, a.version, fp,
-                                        s.version_independent)
+                                        s.version_independent,
+                                        execution_fingerprint(root, cfg, s, ctx))
             if present and cur:
                 flag = "done"
             elif present:
@@ -521,7 +565,8 @@ def main(argv=None) -> int:
         made = [expand(m, ctx) for m in s.makes]
         present = bool(s.makes) and all(artifact_ok(m) for m in made)
         current, why = stage_is_current(state, s.key, a.version, fp,
-                                        s.version_independent)
+                                        s.version_independent,
+                                        execution_fingerprint(root, cfg, s, ctx))
         if present and current and not a.force:
             print(f"{tag} skip - already run against {a.version}/{fp[:12] or 'n-a'} "
                   f"(provenance key {s.key!r})")
@@ -536,10 +581,10 @@ def main(argv=None) -> int:
             state[s.key] = {"version": a.version, "dataset_sha256": fp,
                             "at": time.strftime("%Y-%m-%dT%H:%M:%S"), "adopted": True}
             run_meta["stages"][s.key] = {"status": "adopted", "reason": why}
-            state_p.write_text(json.dumps(state, indent=2))
+            write_json_atomic(state_p, state)
             continue
 
-        inputs = input_versions(plan, state, s, ctx)
+        inputs = input_versions(producer_plan, state, s, ctx)
         mixed = {k: v for k, v in inputs.items() if v["version"] != a.version}
         if mixed:
             lines = "\n    ".join(
@@ -566,6 +611,11 @@ def main(argv=None) -> int:
             overall = overall or (0 if s.optional else 1)
             continue
 
+        # Invalidate the success marker before touching this stage's old outputs.
+        # A preempted --force rerun must not leave partial outputs eligible for reuse.
+        if s.key in state:
+            del state[s.key]
+            write_json_atomic(state_p, state)
         argv_r = [x.format(**ctx) if isinstance(x, str) else x for x in s.argv]
         log_p = state_dir / f"{s.log_name}.log"
         print(f"{tag} {s.note}")
@@ -596,7 +646,7 @@ def main(argv=None) -> int:
         dt = time.time() - t0
 
         # "exited 0" is not success: the artifact must exist. This is the Stage-7 failure
-        # mode from CHANGES_V2.md, where the stage logged success and produced nothing.
+        # mode from docs/archive/CHANGES_V2.md, where the stage logged success and produced nothing.
         absent = [str(m) for m in made if not artifact_ok(m)]
         ok = rc == 0 and not absent
         status = "ok" if ok else ("failed" if rc else "no-output")
@@ -614,6 +664,7 @@ def main(argv=None) -> int:
                 # Re-read the fingerprint: the `data` stage is what creates it.
                 cur_fp = dataset_fingerprint(proc, a.version)
                 state[s.key] = {"version": a.version, "dataset_sha256": cur_fp,
+                                'execution_sha256': execution_fingerprint(root, cfg, s, ctx),
                                 "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                 "seconds": round(dt, 1)}
                 if inputs:
@@ -642,13 +693,13 @@ def main(argv=None) -> int:
                           f"  python scripts/run_pipeline.py --version {a.version} --from {s.name}")
                     break
 
-        state_p.write_text(json.dumps(state, indent=2))
-        (state_dir / "last_run.json").write_text(json.dumps(run_meta, indent=2))
+        write_json_atomic(state_p, state)
+        write_json_atomic(state_dir / "last_run.json", run_meta)
 
     run_meta["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S")
     run_meta["exit"] = overall
-    (state_dir / "last_run.json").write_text(json.dumps(run_meta, indent=2))
-    state_p.write_text(json.dumps(state, indent=2))
+    write_json_atomic(state_dir / "last_run.json", run_meta)
+    write_json_atomic(state_p, state)
 
     print("\n=== summary ===")
     for n, m in run_meta["stages"].items():

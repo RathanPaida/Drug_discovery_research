@@ -52,32 +52,27 @@ def train_ahc(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, logge
     its DAP value when running `--algo ahc`**, or the effective step size is doubled
     relative to the published configuration and the comparison is confounded.
     """
-    from ..dap import ReplayMemory, ScaffoldFilter
+    from ..dap import ReplayMemory, ScaffoldFilter, prepare_policy, score_rollout
     from ..model import encode_batch
 
     rng = np.random.RandomState(cfg.seed)
-    torch.manual_seed(cfg.seed)
-    prior.to(device).eval()
-    for p in prior.parameters():
-        p.requires_grad_(False)
-    agent.to(device).train()
+    prepare_policy(prior, agent, vocab, cfg, device)
 
     opt = torch.optim.Adam(agent.parameters(), lr=cfg.lr)
     dfilter = ScaffoldFilter(cfg.df_bucket, cfg.df_min_score)
     replay = ReplayMemory(cfg.replay_size)
     topk = float(getattr(cfg, "topk", 0.5))
     min_keep = int(getattr(cfg, "ahc_min_keep", 1))
+    penalty = float(getattr(cfg, "ahc_likelihood_penalty", 0.0))
+    if not 0 < topk <= 1 or min_keep < 1 or not np.isfinite(penalty) or penalty < 0:
+        raise ValueError("Invalid AHC selection or likelihood penalty")
     history, seen = [], set()
     t0 = time.time()
 
     for step in range(1, cfg.steps + 1):
         seqs, _ = agent.sample_with(vocab, cfg.batch_size, cfg.max_len, device, cfg.temperature)
-        smis = [vocab.decode(r) for r in seqs]
-        res = scorer(smis)
-        score = np.asarray(res["score"], dtype=float)
-        valid = np.asarray(res.get("valid", [bool(s) for s in smis]), dtype=bool)
-        scaffolds = res.get("scaffold", [None] * len(smis))
-        score = dfilter(scaffolds, score)
+        smis, score, valid, scaffolds, keys = score_rollout(
+            seqs, vocab, scorer, dfilter, replay)
 
         # THE ONE DIFFERENCE FROM DAP: top-k selection on the SAMPLED batch only.
         #
@@ -91,18 +86,18 @@ def train_ahc(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, logge
         idx = torch.as_tensor(np.where(keep)[0], dtype=torch.long, device=device)
 
         agent.train()
-        agent_nll = agent.nll(seqs[idx])
+        agent_nll = agent.nll(seqs[idx], cfg.temperature)
         with torch.no_grad():
-            prior_nll = prior.nll(seqs[idx])
+            prior_nll = prior.nll(seqs[idx], cfg.temperature)
         s = torch.as_tensor(score[keep], dtype=torch.float32, device=device)
         per_mol = ((-prior_nll + cfg.sigma * s) - (-agent_nll)) ** 2
 
         r_smis, r_scores = replay.sample(cfg.replay_batch, rng)
         if r_smis:
             r_seqs = encode_batch(vocab, r_smis, device)
-            r_agent_nll = agent.nll(r_seqs)
+            r_agent_nll = agent.nll(r_seqs, cfg.temperature)
             with torch.no_grad():
-                r_prior_nll = prior.nll(r_seqs)
+                r_prior_nll = prior.nll(r_seqs, cfg.temperature)
             rs = torch.as_tensor(r_scores, dtype=torch.float32, device=device)
             r_per_mol = ((-r_prior_nll + cfg.sigma * rs) - (-r_agent_nll)) ** 2
             per_mol = torch.cat([per_mol, r_per_mol], 0)
@@ -111,24 +106,18 @@ def train_ahc(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, logge
             agent_nll_all = agent_nll
 
         loss = per_mol.mean()
-        # The reference implementation adds a high-likelihood penalty, `-mean(1/agent_nll)`
-        # at weight 5e3, which discourages the agent from driving any sequence's likelihood
-        # arbitrarily high -- the mechanism behind hill-climbing's usual mode collapse.
-        # Off by default here (`ahc_likelihood_penalty: 0.0`) so `ahc` differs from `dap`
-        # in ONE variable and the comparison stays attributable; set it to 5e3 to reproduce
-        # the published configuration.
-        lp_w = float(getattr(cfg, "ahc_likelihood_penalty", 0.0))
-        if lp_w:
-            loss = loss + lp_w * (-(1.0 / agent_nll_all.clamp_min(1e-6)).mean())
+        # A positive reciprocal NLL penalty discourages probability collapse.
+        if penalty:
+            loss = loss + penalty * (1.0 / agent_nll_all.clamp_min(1e-6)).mean()
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(agent.parameters(), cfg.grad_clip)
+        torch.nn.utils.clip_grad_norm_(agent.parameters(), cfg.grad_clip, error_if_nonfinite=True)
         opt.step()
 
-        replay.add([s_ for s_, v in zip(smis, valid) if v],
-                   [r for r, v in zip(score, valid) if v])
-        fresh = {s_ for s_ in smis if s_} - seen
+        replay.add(smis, score, keys)
+        unique = {key for key in keys if key}
+        fresh = unique - seen
         seen |= fresh
         m = {"step": step, "loss": float(loss.item()),
              "score_mean": float(score.mean()),
@@ -137,7 +126,7 @@ def train_ahc(prior, agent, vocab, scorer, cfg, device="cpu", log_every=1, logge
              "n_kept": int(keep.sum()), "n_batch": int(len(score)),
              "n_replayed": len(r_smis),
              "validity": float(valid.mean()),
-             "uniqueness": len({s_ for s_ in smis if s_}) / max(len(smis), 1),
+             "uniqueness": len(unique) / len(smis),
              "novel_frac": len(fresh) / max(len(smis), 1),
              "n_scaffolds": len({s_ for s_ in scaffolds if s_}),
              "prior_nll": float(prior_nll.mean().item()),

@@ -71,6 +71,21 @@ def load_config(path=None, *, resolve=True) -> dict:
     return cfg
 
 
+def write_json_atomic(path, data) -> None:
+    """Keep the previous complete progress record if a job is interrupted."""
+    from tempfile import NamedTemporaryFile
+    path = Path(path)
+    stream = NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".partial",
+                                mode="w", encoding="utf-8", delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            json.dump(data, stream, indent=2)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def sha256_file(path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
