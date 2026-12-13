@@ -1,22 +1,8 @@
-"""Single source of truth for locating the precomputed feature store, plus manifest
-integrity verification.
+"""Canonical repository paths and feature-store integrity verification.
 
-Why this module exists
-----------------------
-The feature-store location was previously hardcoded in seven places as
-`Path("d:/ML_Research/ml_research/ml_research/features")` -- in two of them as the PRIMARY
-value rather than a fallback. On any machine that is not that one, those stages either
-crashed or (worse, given the fail-open defaults elsewhere) silently proceeded without the
-reference data. Resolution order is now:
-
-    1. $TNK1_FEATURES_DIR                     (explicit override; wins everywhere)
-    2. <repo root>/ml_research/features       (the committed layout)
-    3. ./ml_research/features, ./features     (cwd-relative, for ad-hoc runs)
-
-The store itself is gitignored (~280 MB of parquet/npz), so only `manifest.json` and the
-summary JSONs are in the repository. `manifest.json` carries a sha256 per file, which
-`verify_features` checks -- the difference between "the pipeline ran" and "the pipeline ran
-on the data we claim it ran on".
+Features live in <repo>/data/features unless TNK1_FEATURES_DIR explicitly selects
+another store. The working directory never selects a different dataset implicitly.
+Large feature files are gitignored; manifest.json records their SHA-256 digests.
 """
 from __future__ import annotations
 
@@ -50,7 +36,7 @@ def resolve_path(p, *, root: Optional[Path] = None) -> Path:
     of artifacts there. Stage 0 would then report the real store as ready while the stage
     that followed read and wrote an empty one.
 
-    That is the same failure shape as every defect in PIPELINE_AUDIT.md: no exception, no
+    That is the same failure shape as every defect in docs/PIPELINE_AUDIT.md: no exception, no
     log line, a wrong answer. Anchoring to the repo root makes the pipeline's location
     depend on the installed package, not on where the operator happened to be standing.
 
@@ -84,37 +70,12 @@ def features_dir(required: bool = False) -> Path:
             raise FileNotFoundError(f"${_ENV_VAR} points at a missing directory: {p}")
         return p
 
-    # Repo-anchored candidates first. The two CWD-relative ones are kept for ad-hoc runs
-    # from a data directory, but they WARN: a relative candidate resolves against the
-    # process working directory, so it can silently point at a different feature store
-    # than the one the repo ships -- the same class of failure as the CWD-relative config
-    # paths that `resolve_path` exists to prevent. Everything the pipeline does resolves
-    # the repo-anchored path first, so a warning here means something unusual is going on.
-    anchored = [
-        repo_root() / "data" / "features",
-        repo_root() / "ml_research" / "features",      # pre-reorganisation layout
-    ]
-    relative = [Path("data/features"), Path("features")]
-    for c in anchored:
-        if c.exists():
-            return c
-    for c in relative:
-        if c.exists():
-            import warnings
-            warnings.warn(
-                f"feature store resolved to the CWD-relative path {c.resolve()} because "
-                f"none of {[str(a) for a in anchored]} exist. This depends on where the "
-                f"process was started; set ${_ENV_VAR} to make it explicit.",
-                RuntimeWarning, stacklevel=2,
-            )
-            return c
-    candidates = anchored + relative
-    if required:
+    path = repo_root() / 'data' / 'features'
+    if required and not path.is_dir():
         raise FileNotFoundError(
-            f"feature store not found; looked in {[str(c) for c in candidates]}. "
-            f"Set ${_ENV_VAR} to its location."
+            f"feature store not found at {path}. Set ${_ENV_VAR} to its location."
         )
-    return candidates[0]
+    return path
 
 
 def feature_file(name: str, required: bool = False) -> Path:
@@ -123,7 +84,7 @@ def feature_file(name: str, required: bool = False) -> Path:
     if required and not p.exists():
         raise FileNotFoundError(
             f"missing feature file '{name}' in {features_dir()}. It is gitignored "
-            f"(see ml_research/features/README.md); restore it or set ${_ENV_VAR}."
+            f"(see data/features/README.md); restore it or set ${_ENV_VAR}."
         )
     return p
 

@@ -13,16 +13,10 @@ torch>=2.1
 meeko
 gemmi
 
-# PPID / QEPPI drug-likeness used by scripts/run_rl_novel_generation.py
-# QEPPI is not on PyPI under this name for all platforms; see its upstream repo.
-# QEPPI
-
-# Retrospective baselines (Stage 2)
-xgboost
-
-# Stage 2b model zoo (optional, and reported as missing rather than failing the run --
-# see tnk1.zoo.available()). Three of these are the literature's top picks for a dataset
-# of ~172 molecules, so install them before any sweep you intend to report.
-lightgbm
-catboost
-ngboost
+# Required by the complete model comparison and GPU campaign.
+xgboost>=2.0
+lightgbm>=4.0
+catboost>=1.2
+ngboost>=0.4
+gpytorch>=1.11
+tqdm>=4.65

@@ -1,0 +1,27 @@
+{
+  "_note": [
+    "Pre-seeded provenance for the artifacts SHIPPED pre-built in this bundle, so",
+    "scripts/run_pipeline.py does not rebuild them.",
+    "  data     - kinome_long_v3.parquet, frozen and self-certifying via its .sha256.",
+    "             Its SOURCE (kinome_all_measurements_3.95M.parquet, 185 MB) is deliberately",
+    "             NOT shipped, so Stage 1 cannot and need not re-run.",
+    "  store    - kinase_store.npz. Rebuilding needs the ESM-2 650M weights (~2.5 GB).",
+    "  pretrain - ssl_encoder.pt, masked-atom SSL on the 788k corpus.",
+    "Delete an entry to force that stage to run; --force overrides all of them."
+  ],
+  "data": {
+    "version": "v3",
+    "dataset_sha256": "76ab324c18254853a8302829ea2b5fc0b1f58024ca02b92e590a452bb22caa52",
+    "at": "shipped pre-built"
+  },
+  "store": {
+    "version": "any",
+    "dataset_sha256": "",
+    "at": "shipped pre-built (no ESM-2 download needed)"
+  },
+  "pretrain": {
+    "version": "v3",
+    "dataset_sha256": "76ab324c18254853a8302829ea2b5fc0b1f58024ca02b92e590a452bb22caa52",
+    "at": "shipped pre-built"
+  }
+}

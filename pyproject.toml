@@ -83,7 +83,6 @@ Repository = "https://github.com/RathanPaida/Drug_discovery_research"
 
 [tool.setuptools.packages.find]
 include = ["tnk1*", "rl_min*"]
-exclude = ["TO_RUN_ON_GPU*"]
 
 [tool.setuptools.package-data]
 tnk1 = ["py.typed"]

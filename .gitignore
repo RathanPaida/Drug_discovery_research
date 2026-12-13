@@ -24,7 +24,7 @@ data/raw/tnk1_data/
 # those land in data/features/ which is already excluded above. The ChEMBL 37 database
 # and the tarball are BUILD inputs -- nothing on the GPU node reads them -- so they stay
 # off the cluster entirely. See docs/NEW_DATA_INTEGRATION.md for what gets promoted.
-NEW_DATA/
+data/raw/acquisition_2026_11_23/
 
 # Inputs promoted out of that drop. kinome_raw_union.parquet (11.5 MB) is the source
 # scripts/build_kinome_chembl37.py re-aggregates, and the built table lands in
@@ -36,6 +36,7 @@ data/features/kinome_chembl37.parquet
 **/data/features/kinome_chembl37.parquet
 *.sqlite3
 *.zip
+!docs/archive/legacy_interfaces_2026_12_13.zip
 *.tar.gz
 *.tsv
 *.tab
@@ -77,9 +78,12 @@ desktop.ini
 *.exe
 tools/
 
-# Standalone execution and runner script files (consolidated into TNK1_Master_Pipeline.ipynb)
-create_master_notebook.py
-reorganize_project.py
+# Generated distribution archives and temporary maintenance workspace.
+dist/
+build/
+.cleanup_tmp/
+# Only a protected, unused runtime remains locally after source consolidation.
+TO_RUN_ON_GPU/
 
 # Logs and runtime outputs
 *.log
@@ -134,3 +138,9 @@ paper/**/qa_pages/
 _pandoc_src.tex
 **/_pandoc_src.tex
 tmp_pandoc_src.tex
+
+# Per-run processed inputs (runs/<name>/processed/) are copies of the frozen
+# tables, rebuilt by scripts/prepare_reliable_run.py. The run's config.yaml,
+# preparation.json and split JSONs are the records worth keeping.
+runs/**/processed/*.parquet
+runs/**/processed/*.npz

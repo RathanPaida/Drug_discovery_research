@@ -20,6 +20,9 @@ tests put the boundary under test instead of under a comment.
 from __future__ import annotations
 
 import re
+import os
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -28,19 +31,13 @@ from rl_min.algos import ALGOS
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# The shell scripts live at TO_RUN_ON_GPU/hpc/ in the repository and at hpc/ when running
-# from inside the bundle itself, which is a full mirror. Resolving both means these checks
-# are live in the place that actually submits the jobs, not only in the repo.
-HPC = next((p for p in (ROOT / "TO_RUN_ON_GPU" / "hpc", ROOT / "hpc") if p.is_dir()),
-           ROOT / "TO_RUN_ON_GPU" / "hpc")
-
-pytestmark = pytest.mark.skipif(not HPC.is_dir(), reason="hpc/ scripts not present")
+# Local and cluster execution share the same checkout and submission scripts.
+HPC = ROOT / "hpc"
 
 
 def _text(name: str) -> str:
     p = HPC / name
-    if not p.is_file():
-        pytest.skip(f"{p} absent")
+    assert p.is_file(), f"required HPC script is absent: {p}"
     return p.read_text()
 
 
@@ -51,6 +48,41 @@ def _bash_array(text: str, name: str) -> list[str]:
 
 
 # ------------------------------------------------- the RL objective set, shell vs Python
+
+@pytest.mark.skipif(os.name != "posix" or not shutil.which("bash"), reason="Slurm requires Bash")
+@pytest.mark.parametrize("script", sorted(HPC.glob("*.sh")), ids=lambda p: p.name)
+def test_shell_parses(script):
+    subprocess.run(["bash", "-n", str(script)], check=True)
+
+
+@pytest.mark.skipif(os.name != "posix" or not shutil.which("bash"), reason="Slurm requires Bash")
+def test_campaign_preview_enforces_budget_and_keeps_mode():
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("TNK1_", "SBATCH_"))}
+    cmd = ["bash", "hpc/run_pipeline.sh", "full", "--models-only", "--dry-run"]
+    def preview(**overrides):
+        return subprocess.run(cmd, cwd=ROOT, env={**env, **overrides}, capture_output=True, text=True)
+    result = preview(TNK1_SHARDS="12")
+    assert result.returncode == 0 and "--gres=shard:12" in result.stdout
+    assert "hpc/submit_campaign.sh --models-only" in result.stdout
+    for invalid in ("0", "37", "2+2", "-2"):
+        assert preview(TNK1_SHARDS=invalid).returncode != 0
+    assert preview(TNK1_LANES="2").returncode != 0
+    assert preview(TNK1_SBATCH_ARGS="--gres=gpu:1").returncode != 0
+
+
+@pytest.mark.skipif(os.name != "posix" or not shutil.which("bash"), reason="Slurm requires Bash")
+def test_submission_receipts_are_checked_without_slurm():
+    script = """
+        source hpc/_config.sh
+        sbatch() { echo '123;cluster'; }
+        [ "$(tnk1_submit ignored)" = 123 ] || exit 1
+        sbatch() { echo 'invalid'; }
+        if tnk1_submit ignored; then exit 1; fi
+        sbatch() { return 1; }
+        if tnk1_submit ignored; then exit 1; fi
+    """
+    subprocess.run(["bash", "-c", script], cwd=ROOT, check=True)
+
 
 def test_submit_array_lists_exactly_the_registered_algorithms():
     shell = _bash_array(_text("submit_array.sh"), "RL_ALGOS")
@@ -93,7 +125,7 @@ def test_documented_array_ranges_cover_every_algorithm():
 def test_representation_sweep_range_matches_its_own_array():
     """The same check for ZOO_REPS, which legitimately has a different length."""
     arr = _bash_array(_text("submit_array.sh"), "ZOO_REPS")
-    m = re.search(r'submit_array\s+cpu\s+zoorep\s+""\s+"0-(\d+)%', _text("run_sweeps.sh"))
+    m = re.search(r'submit_array\s+cpu\s+zoorep\s+"\$STACK"\s+"0-(\d+)%', _text("run_sweeps.sh"))
     assert m, "could not find the zoorep submit_array call"
     assert int(m.group(1)) == len(arr) - 1, (
         f"run_sweeps.sh queues 0-{m.group(1)} for {len(arr)} representations")
@@ -121,13 +153,10 @@ def test_every_submitting_script_reads_tnk1_version(name):
         f"{name} never consults $TNK1_VERSION, so it cannot follow a re-freeze")
 
 
-def test_run_tnk1_honours_tnk1_version():
-    p = HPC.parent / "run_tnk1.sh"      # bundle root, wherever hpc/ was found
-    if not p.is_file():
-        pytest.skip("run_tnk1.sh absent")
-    txt = p.read_text()
+def test_canonical_hpc_runner_honours_tnk1_version():
+    txt = _text('run_pipeline.sh')
     assert "TNK1_VERSION" in txt
-    assert not re.search(r"--version\s+v\d", txt), "run_tnk1.sh still pins a version"
+    assert not re.search(r"--version\s+v\d", txt), "HPC runner still pins a version"
 
 
 # ------------------------------------------------------------------ stage-name agreement

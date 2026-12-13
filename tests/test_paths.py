@@ -46,6 +46,18 @@ def test_env_override_wins(monkeypatch, tmp_path):
     assert paths.features_dir() == tmp_path
 
 
+def test_missing_canonical_store_never_selects_a_legacy_or_cwd_copy(monkeypatch, tmp_path):
+    root = tmp_path/'checkout'; root.mkdir()
+    (root/'ml_research/features').mkdir(parents=True)
+    (tmp_path/'features').mkdir()
+    monkeypatch.setattr(paths, 'repo_root', lambda: root)
+    monkeypatch.delenv('TNK1_FEATURES_DIR', raising=False)
+    monkeypatch.chdir(tmp_path)
+    assert paths.features_dir() == root/'data/features'
+    with pytest.raises(FileNotFoundError, match='feature store not found'):
+        paths.features_dir(required=True)
+
+
 def test_env_override_pointing_nowhere_raises_when_required(monkeypatch, tmp_path):
     monkeypatch.setenv("TNK1_FEATURES_DIR", str(tmp_path / "nope"))
     with pytest.raises(FileNotFoundError, match="TNK1_FEATURES_DIR"):
