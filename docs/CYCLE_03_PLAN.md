@@ -3,7 +3,7 @@
 **Written:** 2026-11-20
 **Status of the code:** committed and tested (383 hermetic tests pass; 13 skip without RDKit/torch). **Nothing in this document has been run on real data yet.**
 
-This is the companion to [`RUN_REPORT_V3_HPC.md`](../RUN_REPORT_V3_HPC.md), which records what the v3 run established. That report's conclusion was negative and correct: the deep ensemble that drives the RL reward is the worst model in the repository, its uncertainty is uninformative, and the generator exploited it. Everything below is addressed at that.
+This is the companion to [`RUN_REPORT_V3_HPC.md`](reports/RUN_REPORT_V3_HPC.md), which records what the v3 run established. That report's conclusion was negative and correct: the deep ensemble that drives the RL reward is the worst model in the repository, its uncertainty is uninformative, and the generator exploited it. Everything below is addressed at that.
 
 ---
 
@@ -277,7 +277,7 @@ From the v3 report, unchanged:
 New, from this cycle:
 
 - **Do not report a `--repeats 1` zoo run.** It reuses only the frozen splits; the Wilcoxon floor applies and the corrected t-test has 5 points.
-- **Do not report `in_sample_report_do_not_quote`** from `stage4b_stack.json`. The honest number is `discrete_super_learner.cv_risk`.
+- **Do not report internal selection risk as test performance.** As of the 11 December reliability revision, use `nested_report` from a newly generated `stage4b_stack.json`. `discrete_super_learner.cv_risk` is used for selection and is not an independent estimate of the selected procedure's performance. Historical stack outputs require regeneration under the corrected nesting.
 - **Do not describe `ZooCritic`'s two synthetic members as an ensemble.** They are a carrier for one model's own uncertainty.
 - **A smoke config (`repeats: 1`, `min_rows: 5`) must never be reported.** It proves the chain runs.
 

@@ -4,7 +4,7 @@ This answers one question: **for any artifact in the pipeline, what produced it,
 what, and can it be rebuilt?**
 
 It exists because the answer used to be partly "nobody knows". The feature store was
-consumed by Stages 0–8 and produced by no committed code; `PIPELINE_AUDIT.md` OPEN-4 named
+consumed by Stages 0–8 and produced by no committed code; `docs/PIPELINE_AUDIT.md` OPEN-4 named
 a `build_full_kinome_measurements.py` that was not in the repository, and the harvester
 that built the raw layer had run from a different machine
 (`C:\Users\Abhinav Kumar\OneDrive\Desktop\ml_research\`, visible in

@@ -30,7 +30,7 @@ def main():
     ap.add_argument('--out',type=Path,default=Path(__file__).with_name('verified_metrics.json'))
     args=ap.parse_args()
     root=args.root.resolve()
-    runs=args.runs.resolve() if args.runs else root/'TO_RUN_ON_GPU/results_hpc/runs'
+    runs=args.runs.resolve() if args.runs else root/'runs/archive/hpc_export/runs'
     used=[]
     def csv(p):
         used.append(p); return pd.read_csv(p)

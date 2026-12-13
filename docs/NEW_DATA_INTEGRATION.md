@@ -1,6 +1,6 @@
 # The second data drop: what was promoted, what was not, and why
 
-The drop arrived as `NEW_DATA/`, 37 GB: eleven zip parts plus three oversized files
+The drop arrived as `data/raw/acquisition_2026_11_23/`, 37 GB: eleven zip parts plus three oversized files
 Google Drive exported separately. It is a **second, independent acquisition project**
 (`tnk1_acquire/`) that set out to rebuild every tier of this project's data from primary
 sources, and to close the two gaps `DATA_PROVENANCE.md` records — the `data/features/`

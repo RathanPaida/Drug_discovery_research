@@ -2,7 +2,7 @@
 
 Each block carries a `tier`:
   T1 = recomputed here or by the 2026-12-02 audit from raw artifacts on this machine
-  T2 = transcribed from RUN_REPORT_CYCLE03_HPC.md (v4 campaign; raw artifacts on the
+  T2 = transcribed from docs/reports/RUN_REPORT_CYCLE03_HPC.md (v4 campaign; raw artifacts on the
        cluster, not retrieved -- see sec. "Evidence tiers")
 Nothing in this file is estimated, rounded up, or inferred from a different run.
 """

@@ -2,7 +2,7 @@
 
 Reads nothing from the training pipeline and writes nothing into runs/.
 Verified figures come from audit_local/verified_metrics.json; Cycle-03 figures
-are transcribed from RUN_REPORT_CYCLE03_HPC.md and are labelled as such.
+are transcribed from docs/reports/RUN_REPORT_CYCLE03_HPC.md and are labelled as such.
 """
 from pathlib import Path
 import json
@@ -274,7 +274,7 @@ ITEMS = [
    ['Pretraining ablation','A0 scratch 1.144 → A5 pretrained 0.560 RMSE','51% reduction; the one clear positive result'],
    ['Added refinements','A6 0.591, A7 full recipe 0.587','No improvement over plain fine-tuning'],
    ['RL objectives','3 of 8 valid (6.3–7.3× prior); 5 quarantined','Scaling defect and policy collapse; re-runs queued'],
-  ],'note':'Source: RUN_REPORT_CYCLE03_HPC.md, sections 3.1–3.5. Note that A0 and A5 differ in several recipe elements at once, so the 51% figure cannot be attributed to pretraining alone.',
+  ],'note':'Source: docs/reports/RUN_REPORT_CYCLE03_HPC.md, sections 3.1–3.5. Note that A0 and A5 differ in several recipe elements at once, so the 51% figure cannot be attributed to pretraining alone.',
   'widths':[1.5,2.6,2.57]},
 
  {'kind':'h1','text':'5  The candidates, and the gap that matters'},
@@ -408,7 +408,7 @@ ITEMS = [
 
  {'kind':'h1','text':'Appendix  Provenance'},
  {'kind':'p','text':'All re-verified figures derive from archived raw outputs under '
-  'TO_RUN_ON_GPU/results_hpc/runs together with the frozen dataset and split files, with SHA256 hashes recorded '
+  'runs/archive/hpc_export/runs together with the frozen dataset and split files, with SHA256 hashes recorded '
   'for fifteen inputs in paper/results_analysis_2026_12_02/audit_local/verified_metrics.json. Per-fold '
   'recomputation reproduced the stored summaries to within 2.2e-16. The recomputation script, figure code, '
   'manuscript source and this briefing’s source are in the same directory. No training output was modified and '
@@ -416,6 +416,6 @@ ITEMS = [
 ]
 
 if __name__ == '__main__':
-    out, doc = build(ITEMS, 'PROFESSOR_BRIEFING_2026_12_03.docx', TITLE, SUBTITLE)
+    out, doc = build(ITEMS, 'docs/reports/PROFESSOR_BRIEFING_2026_12_03.docx', TITLE, SUBTITLE)
     print(out)
     print(f"paragraphs: {len(doc.paragraphs)}; tables: {len(doc.tables)}")

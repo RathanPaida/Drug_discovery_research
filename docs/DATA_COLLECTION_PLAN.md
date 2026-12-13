@@ -7,7 +7,7 @@
 
 ## 0. Why this is the priority
 
-The project's binding constraint is **172 exact TNK1 measurements**, and everything awkward in [`RUN_REPORT_V3_HPC.md`](../RUN_REPORT_V3_HPC.md) follows from it:
+The project's binding constraint is **172 exact TNK1 measurements**, and everything awkward in [`RUN_REPORT_V3_HPC.md`](reports/RUN_REPORT_V3_HPC.md) follows from it:
 
 | What breaks | Because |
 |---|---|

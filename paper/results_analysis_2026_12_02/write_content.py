@@ -23,7 +23,7 @@ pages.append([
 pages.append([
  h('2 Materials and methods'),
  sub('2.1 Evidence scope and provenance'),
- p('This study is a retrospective analysis of existing computational runs, with an artifact cutoff of 2 December 2026. Primary quantitative evidence comes from archived version 3 CSV and JSON outputs in TO_RUN_ON_GPU/results_hpc/runs, together with the corresponding local frozen dataset and split files. We recomputed summary metrics and checked joins by compound identifier and fold. Input hashes and analysis scripts accompany the manuscript. No model retraining or new biological assays were performed for this analysis.'),
+ p('This study is a retrospective analysis of existing computational runs, with an artifact cutoff of 2 December 2026. Primary quantitative evidence comes from archived version 3 CSV and JSON outputs in runs/archive/hpc_export/runs, together with the corresponding local frozen dataset and split files. We recomputed summary metrics and checked joins by compound identifier and fold. Input hashes and analysis scripts accompany the manuscript. No model retraining or new biological assays were performed for this analysis.'),
  p('The later Cycle 03 evidence is a dated campaign report last updated on 1 December 2026. It describes predictor stages on version 4 and generation stages on version 3, and records corrected jobs queued after the earlier results. Its numerical tables are treated as reported results rather than independently reproduced measurements. Queued work is not evidence of successful completion. Historical Cycle 01 docking and registry claims are not transferred to these later candidates.'),
  table('Table 1. Evidence populations and their interpretation.', ['Evidence','Population','Use in this study'],[
  ['Version 3 paired critic outputs','127 exact rows; five folds','Direct recomputation of model comparisons'],
@@ -132,12 +132,12 @@ refs=[
 pages.append([h('References')]+[{'kind':'ref','text':r} for r in refs]+[
  h('Appendix A Evidence map'),
  table('Table A1. Key artifact locations relative to the project root.', ['Location','Role'],[
- ['TO_RUN_ON_GPU/results_hpc/runs/critic_comparison.csv','Paired fold metrics'],
- ['TO_RUN_ON_GPU/results_hpc/runs/critic_comparison_per_row.csv','Paired prediction and residual reanalysis'],
- ['TO_RUN_ON_GPU/results_hpc/runs/stage4_oof_predictions.csv','Development uncertainty and calibration reconstruction'],
- ['TO_RUN_ON_GPU/results_hpc/runs/stage4_uq_comparison.csv','Fixed-test Gaussian coverage diagnostics'],
- ['TO_RUN_ON_GPU/results_hpc/runs/rl_min/history.csv','Version 3 optimization trajectory'],
- ['RUN_REPORT_CYCLE03_HPC.md','Reported later comparisons and status'],
+ ['runs/archive/hpc_export/runs/critic_comparison.csv','Paired fold metrics'],
+ ['runs/archive/hpc_export/runs/critic_comparison_per_row.csv','Paired prediction and residual reanalysis'],
+ ['runs/archive/hpc_export/runs/stage4_oof_predictions.csv','Development uncertainty and calibration reconstruction'],
+ ['runs/archive/hpc_export/runs/stage4_uq_comparison.csv','Fixed-test Gaussian coverage diagnostics'],
+ ['runs/archive/hpc_export/runs/rl_min/history.csv','Version 3 optimization trajectory'],
+ ['docs/reports/RUN_REPORT_CYCLE03_HPC.md','Reported later comparisons and status'],
  ['paper/results_analysis_2026_12_02/audit_local/verified_metrics.json','Recomputed values and source hashes']
  ],'The archive directory identifies version 3 evidence. The Cycle 03 document is a separate, later source.',[4.4,2.31])
 ])

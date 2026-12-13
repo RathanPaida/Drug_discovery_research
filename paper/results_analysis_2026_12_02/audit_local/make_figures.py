@@ -8,7 +8,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
 ROOT=Path(__file__).resolve().parents[3]
-RUNS=ROOT/'TO_RUN_ON_GPU/results_hpc/runs'
+RUNS=ROOT/'runs/archive/hpc_export/runs'
 OUT=Path(__file__).with_name('figures')
 OUT.mkdir(exist_ok=True)
 plt.rcParams.update({'font.family':'DejaVu Sans','font.size':9,
