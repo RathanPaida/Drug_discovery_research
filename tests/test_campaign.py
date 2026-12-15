@@ -11,9 +11,19 @@ from scripts.run_pipeline import build_plan
 def test_campaign_plan_has_every_model_and_algorithm():
     p = subprocess.run([sys.executable, 'scripts/run_campaign.py', '--plan'], capture_output=True, text=True, check=True)
     plan = json.loads(p.stdout)
-    assert len(plan['models']) == 26 and len(plan['rl']) == 8
+    from tnk1.zoo import REGISTRY
+    assert set(plan['models']) == set(REGISTRY) and len(plan['rl']) == 8
     assert {'transfer', 'ablate', 'stack'} <= set(plan['stages'])
     assert plan['retro_enabled']
+
+def test_model_plan_excludes_screening_and_final_holdout(capsys):
+    from scripts.run_campaign import main
+    assert main(['--plan', '--models-only']) == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert {'baselines', 'store', 'ens', 'oof', 'calibrate', 'stack', 'retrieval', 'transfer', 'ablate'} <= set(plan['stages'])
+    assert not {'compare', 'admet', 'prior'}.intersection(plan['stages'])
+    assert not plan['rl'] and not plan['retro_enabled'] and not plan['candidate_stage_per_algorithm']
+
 
 def test_algorithm_candidate_paths_follow_training():
     for algo in ['ppo', 'augmem', 'gflownet']:
@@ -35,7 +45,10 @@ def test_selected_predictor_overrides_only_primary():
             return np.full((3,len(smiles),len(targets)),2.), np.zeros((3,len(smiles),len(targets)))
     class Member:
         def predict(self, smiles): return np.full(len(smiles),8.)
-    d = DiscreteSuperLearner(); d.col_=0; d.stacker_=None
+    d = DiscreteSuperLearner()
+    # predict() fails closed on an unfitted stack, so declare the fitted state the
+    # deployed bundle would carry: one chosen single member, no stacker.
+    d.chosen_, d.names_, d.col_, d.stacker_ = 'single:rf', ['rf'], 0, None
     p = SelectedPredictor({'names':['rf'], 'members':{'rf':Member()}, 'dsl':d, 'residual_sd':.4}, Neural(),'TNK1')
     mu, lv = p.predict_members(['CCO'],['TNK1','SRC'])
     assert mu[:,0,0].mean() == 8 and mu[:,0,1].mean() == 2

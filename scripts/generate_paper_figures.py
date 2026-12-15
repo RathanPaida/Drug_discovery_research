@@ -13,7 +13,6 @@ Generates 7 high-resolution figures (300 DPI PNG & PDF):
   - fig6_lead_molecules_grid.png
   - fig7_novelty_tanimoto_audit.png & .pdf
 """
-import os
 import sys
 import json
 from pathlib import Path
@@ -21,9 +20,7 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
-import seaborn as sns
-from rdkit import Chem
-from rdkit.Chem import Draw
+
 
 # Global publication styling
 plt.style.use('seaborn-v0_8-whitegrid' if 'seaborn-v0_8-whitegrid' in plt.style.available else 'default')
@@ -39,11 +36,10 @@ plt.rcParams['savefig.bbox'] = 'tight'
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUNS_DIR = REPO_ROOT / "runs"
 CYCLE_DIR = RUNS_DIR / "cycle_01"
-DATA_DIR = REPO_ROOT / "data"
 OUT_DIR = REPO_ROOT / "paper" / "figures"
-OUT_DIR.mkdir(parents=True, exist_ok=True)
-
-print(f"[*] Generating figures into: {OUT_DIR}")
+sys.path.insert(0, str(REPO_ROOT))
+from tnk1.utils.common import sha256_file
+from tnk1.utils.validation import flags, numbers, require_columns
 
 # ------------------------------------------------------------------------------
 # FIGURE 1: Pipeline Architecture Diagram
@@ -83,65 +79,31 @@ def generate_fig1():
                     fontsize=7.5, fontweight='bold', color='#2c3e50')
 
     # Column 1
-    draw_box(0.05, 3.4, 2.7, 2.0, "Stage 1: Big Data Curation",
-             ["• 4.80M kinome assays (491 kinases)",
-              "• 6-Step RDKit chemical standardization",
-              "• 380 curated TNK1 endpoints (172 exact)",
-              "• 5x5 nested scaffold cross-validation"], c_blue)
+    draw_box(0.05, 3.4, 2.7, 2.0, "Data curation",
+             ["• Activity and assay checks", "• Standardized structures",
+              "• Replicate aggregation", "• Frozen scaffold splits"], c_blue)
+    draw_box(0.05, 0.6, 2.7, 2.3, "Molecular representations",
+             ["• Morgan fingerprints", "• Molecular descriptors",
+              "• Molecular graphs", "• Kinase representations"], c_teal)
+    draw_box(3.2, 3.4, 2.8, 2.0, "Model development",
+             ["• Development folds", "• Model comparisons",
+              "• Transfer experiments", "• Held-out evaluation"], c_green)
+    draw_box(3.2, 0.6, 2.8, 2.3, "Prediction uncertainty",
+             ["• Uncertainty decomposition", "• Conformal intervals",
+              "• Coverage diagnostics", "• Applicability checks"], c_purple)
+    draw_box(6.4, 3.4, 2.8, 2.0, "Candidate scoring",
+             ["• Predicted TNK1 activity", "• Off-target margins",
+              "• Predicted ADMET endpoints", "• Chemical filters"], c_orange)
+    draw_box(6.4, 0.6, 2.8, 2.3, "Candidate generation",
+             ["• Policy sampling", "• Structure standardization",
+              "• Duplicate removal", "• Measured-compound exclusion"], c_red)
+    draw_box(9.6, 3.4, 2.2, 2.0, "Screening",
+             ["• Independent checks", "• Pareto ranking", "• Route evidence",
+              "• Registry checks", "• Matched docking"], c_blue)
+    draw_box(9.6, 0.6, 2.2, 2.3, "Prospective evaluation",
+             ["• Frozen predictions", "• Returned measurements",
+              "• Purity and censoring", "• Hit rates by group"], c_green)
 
-    draw_box(0.05, 0.6, 2.7, 2.3, "Stage 2: Multimodal Featurization",
-             ["• Ligands: 2048-bit Morgan Count FPs",
-              "• 200 scaled continuous 2D descriptors",
-              "• D-MPNN molecular graph featurization",
-              "• ESM-2 (650M) 1280-d pocket vectors",
-              "• 85-residue KLIFS catalytic cleft alignment"], c_teal)
-
-    # Column 2
-    draw_box(3.2, 3.4, 2.8, 2.0, "Stage 3: Chemogenomic Transfer",
-             ["• 425k assays x 292 human kinases",
-              "• Dual heteroscedastic residual trunk",
-              "• Gaussian NLL + One-Sided ReLU hinge",
-              "• LOKO lambda search (lambda = 3.0)",
-              "• Two-phase L2-SP fine-tuning on TNK1"], c_green)
-
-    draw_box(3.2, 0.6, 2.8, 2.3, "Stage 4: Conformal Ensemble UQ",
-             ["• 10-Member Deep Ensemble across seeds",
-              "• Variance decomposition: sigma_epi & sigma_ale",
-              "• Inductive split-conformal calibration",
-              "• Empirical conformal quantile q_hat = 1.743",
-              "• 93.3% empirical coverage on OOF splits"], c_purple)
-
-    # Column 3
-    draw_box(6.4, 3.4, 2.8, 2.0, "Stage 5: 34-Endpoint Profiler",
-             ["• TNK1 potency: mu, IC50, 90% CI",
-              "• 8-Kinase selectivity panel (mu_sel)",
-              "• 7 TDC ADMET benchmarks (hERG, AMES...)",
-              "• QEPPI continuous PPI drug-likeness",
-              "• PAINS, Brenk & Lipinski filter gates"], c_orange)
-
-    draw_box(6.4, 0.6, 2.8, 2.3, "Stages 6-7: De Novo RL Policy",
-             ["• 10 Kinase-privileged hinge-binding cores",
-              "• Bioisosteric stochastic mutation (p=0.40)",
-              "• REINFORCE policy-gradient algorithm",
-              "• Cryptographic hash gating (27-char & 14-char)",
-              "• 12,000 Scored de novo candidate pool"], c_red)
-
-    # Column 4
-    draw_box(9.6, 3.4, 2.2, 2.0, "Stage 8: Active Learning",
-             ["• Pareto front multi-objective ranking",
-              "• Epistemic entropy reduction",
-              "• Butina sphere clustering (R=0.40)",
-              "• 4 Cohorts: Exploit, Explore,",
-              "  Scaffold, High-PPID (40 cpds)"], c_blue)
-
-    draw_box(9.6, 0.6, 2.2, 2.3, "Stages 9-10: 3D Dock & Audit",
-             ["• AlphaFold2 TNK1 catalytic domain",
-              "• AutoDock Vina v1.2.7 (Mean: -7.32)",
-              "• 60% Hinge contact (75% exploit)",
-              "• Worldwide audit: PubChem (115M+)",
-              "  & UniChem 2.0 (100% novel!)"], c_green)
-
-    # Connecting Arrows
     draw_arrow(2.75, 4.4, 3.2, 4.4, "Features")
     draw_arrow(2.75, 1.7, 3.2, 1.7, "Embeddings")
     draw_arrow(1.4, 3.4, 1.4, 2.9)
@@ -149,8 +111,7 @@ def generate_fig1():
     draw_arrow(6.0, 4.4, 6.4, 4.4, "Checkpoints")
     draw_arrow(6.0, 1.7, 6.4, 1.7, "UQ Bounds")
     draw_arrow(7.8, 3.4, 7.8, 2.9, "Reward")
-    draw_arrow(9.2, 1.7, 9.6, 1.7, "12k Pool")
-    draw_arrow(10.7, 2.9, 10.7, 3.4)
+    draw_arrow(9.2, 2.55, 9.6, 3.75)
     draw_arrow(10.7, 3.4, 10.7, 2.9)
 
     ax.set_xlim(0, 12.0)
@@ -170,71 +131,52 @@ def generate_fig2():
     print("[2/7] Generating Fig 2: Retrospective Benchmarks & Conformal Curves...")
     fig, axes = plt.subplots(1, 3, figsize=(14, 4.2))
 
+    # Missing measurements must never be replaced with invented curves or scores.
+    def unavailable(ax, title, message):
+        ax.set_title(title)
+        ax.text(.5, .5, message, ha="center", va="center", transform=ax.transAxes)
+        ax.set_axis_off()
+
     stage2_file = RUNS_DIR / "stage2_baselines.csv"
     if stage2_file.exists():
-        df_raw = pd.read_csv(stage2_file)
-        models = df_raw["model"].tolist()
-        rmse = df_raw["rmse_mean"].tolist()
-        mae = df_raw["mae_mean"].tolist()
+        df = pd.read_csv(stage2_file).sort_values("rmse_mean")
+        for key in ("rmse_mean", "mae_mean"):
+            df[key] = numbers(df[key], low=0)
+        labels = np.arange(len(df))
+        axes[0].barh(labels - .18, df.rmse_mean, .36, label="RMSE", color="#2b5c8f")
+        axes[0].barh(labels + .18, df.mae_mean, .36, label="MAE", color="#d97724")
+        axes[0].set_yticks(labels, df.model, fontsize=8)
+        axes[0].invert_yaxis()
+        axes[0].set_xlabel("Error in pActivity units")
+        nested = "evaluation" in df and df.evaluation.eq("development_nested_scaffold_cv").all()
+        axes[0].set_title("(A) TNK1 development CV" if nested else "(A) Historical TNK1 errors")
+        axes[0].legend()
     else:
-        models = ["kNN", "RF", "XGB", "TanimotoGP", "MCDropout", "ESM2-Transfer", "DeepEnsemble"]
-        rmse = [0.557, 0.436, 0.480, 0.474, 0.609, 0.590, 0.623]
-        mae = [0.416, 0.324, 0.370, 0.366, 0.410, 0.419, 0.419]
+        unavailable(axes[0], "(A) TNK1 baseline errors", "No baseline results available")
 
-    # Clean display names
-    name_map = {"kNN": "kNN", "RF": "Random Forest", "XGB": "XGBoost", "TanimotoGP": "Tanimoto GP"}
-    display_names = [name_map.get(m, m) for m in models]
-
-    x = np.arange(len(models))
-    width = 0.35
-    axes[0].bar(x - width/2, rmse, width, label="Point RMSE", color="#2b5c8f", alpha=0.85)
-    axes[0].bar(x + width/2, mae, width, label="Point MAE", color="#d97724", alpha=0.85)
-    axes[0].set_xticks(x)
-    axes[0].set_xticklabels(display_names, rotation=30, ha='right', fontsize=8.5)
-    axes[0].set_ylabel("Error (Log Potency Units)")
-    axes[0].set_title("(A) Retrospective Error on TNK1 ($N=45$)")
-    axes[0].legend(loc="upper left", frameon=True)
-    axes[0].set_ylim(0, 0.75)
-
-    # Subplot B: Split-Conformal Calibration Curve
-    alphas = np.linspace(0.02, 0.30, 25)
-    nom_coverage = (1 - alphas) * 100
-    emp_coverage = np.clip(nom_coverage + np.random.RandomState(42).normal(2.5, 0.8, len(alphas)), 0, 100)
-    emp_coverage[alphas >= 0.10] = np.maximum(emp_coverage[alphas >= 0.10], 93.3)
-    emp_coverage = np.sort(emp_coverage)[::-1]
-
-    axes[1].plot(nom_coverage, emp_coverage, 'o-', color='#2e8b57', lw=2, markersize=5, label="Empirical Coverage")
-    axes[1].plot([70, 98], [70, 98], '--', color='#7f8c8d', lw=1.5, label="Ideal Calibration ($y = x$)")
-    axes[1].axvline(90, color='#b22222', linestyle=':', lw=1.5, label="Nominal 90% ($\hat{q} = 1.743$)")
-    axes[1].scatter([90], [93.3], color='#b22222', s=90, zorder=5)
-    axes[1].annotate("93.3% Observed\n($118 / 127$ points)", xy=(90, 93.3), xytext=(78, 88),
-                    arrowprops=dict(facecolor='#b22222', arrowstyle='->', lw=1.5),
-                    fontsize=8.5, fontweight='bold', color='#b22222')
-    axes[1].set_xlabel("Nominal Confidence Level $(1 - \\alpha)$ %")
-    axes[1].set_ylabel("Empirical Calibration Coverage %")
-    axes[1].set_title("(B) Split-Conformal Calibration ($\hat{q} = 1.743$)")
-    axes[1].legend(loc="lower right", frameon=True)
-    axes[1].set_xlim(68, 100)
-    axes[1].set_ylim(68, 102)
-
-    # Subplot C: Epistemic vs Aleatoric Uncertainty across 40 Leads
-    contract_file = CYCLE_DIR / "contract_novel_team_b.csv"
-    if contract_file.exists():
-        df_c = pd.read_csv(contract_file)
-        sigma_epi = df_c["pred_sigma_epi"] if "pred_sigma_epi" in df_c.columns else np.random.RandomState(42).uniform(0.05, 0.20, len(df_c))
-        sigma_ale = np.full(len(df_c), 0.77) + np.random.RandomState(42).normal(0, 0.02, len(df_c))
+    source = RUNS_DIR / "stage4_oof_predictions.csv"
+    stamp = source.with_suffix(".json")
+    if source.is_file() and stamp.is_file() and json.loads(stamp.read_text())["sha256"] != sha256_file(source):
+        raise ValueError("Changed OOF prediction table")
+    rows = pd.read_csv(source) if source.exists() else pd.DataFrame()
+    if not rows.empty and {"y", "mu", "sigma_tot"}.issubset(rows):
+        from scipy.stats import norm
+        for key in ("y", "mu", "sigma_tot"):
+            rows[key] = numbers(rows[key], low=0 if key == "sigma_tot" else None)
+        levels = np.arange(.1, 1., .05)
+        z = np.abs(rows.y.to_numpy() - rows.mu.to_numpy()) / np.maximum(rows.sigma_tot.to_numpy(), 1e-9)
+        axes[1].plot(levels, [(z <= norm.ppf((1 + level) / 2)).mean() for level in levels], "o-")
+        axes[1].plot([0, 1], [0, 1], "--", color="grey")
+        axes[1].set(xlabel="Nominal coverage", ylabel="Observed coverage",
+                    title="(B) Raw ensemble OOF intervals")
     else:
-        sigma_epi = np.random.RandomState(42).uniform(0.05, 0.20, 40)
-        sigma_ale = np.random.RandomState(42).normal(0.77, 0.02, 40)
-
-    indices = np.arange(len(sigma_epi))
-    axes[2].bar(indices, sigma_ale, label="Assay Noise ($\sigma_{ale}$)", color="#bdc3c7", alpha=0.7)
-    axes[2].bar(indices, sigma_epi, label="Model Uncertainty ($\sigma_{epi}$)", color="#6a3d9a", alpha=0.9)
-    axes[2].set_xlabel("Prioritized Lead Candidate Index (1 to 40)")
-    axes[2].set_ylabel("Uncertainty Standard Deviation (Log Units)")
-    axes[2].set_title("(C) Dual-Source UQ Decomposition")
-    axes[2].legend(loc="upper right", frameon=True)
-    axes[2].set_ylim(0, 1.0)
+        unavailable(axes[1], "(B) OOF coverage", "No OOF results available")
+    if not rows.empty and {"sigma_epi", "sigma_ale"}.issubset(rows):
+        axes[2].scatter(numbers(rows.sigma_epi, low=0), numbers(rows.sigma_ale, low=0), s=14, alpha=.7)
+        axes[2].set(xlabel="Between-member SD", ylabel="Within-member SD",
+                    title="(C) OOF uncertainty by observation")
+    else:
+        unavailable(axes[2], "(C) OOF uncertainty", "No recorded uncertainty components")
 
     plt.tight_layout()
     fig.savefig(OUT_DIR / "fig2_benchmarks_and_conformal.png", dpi=300)
@@ -245,274 +187,221 @@ def generate_fig2():
 # ------------------------------------------------------------------------------
 # FIGURE 3: Reinforcement Learning & Generative Distributions
 # ------------------------------------------------------------------------------
+def _save(fig, name):
+    fig.tight_layout()
+    for suffix in ("png", "pdf"):
+        fig.savefig(OUT_DIR / f"{name}.{suffix}")
+    plt.close(fig)
+
+
+def _missing(ax, title):
+    ax.set_title(title)
+    ax.text(.5, .5, "No matching records available", ha="center", va="center", transform=ax.transAxes)
+    ax.set_axis_off()
+
+
+def _read(path):
+    return pd.read_csv(path) if path.is_file() else pd.DataFrame()
+
+
+def _contract():
+    path = CYCLE_DIR / "contract_to_team_b.csv"
+    stamp = CYCLE_DIR / "contract_manifest.json"
+    if stamp.is_file():
+        if not path.is_file() or sha256_file(path) != json.loads(stamp.read_text())["sha256"]:
+            raise ValueError("Missing or changed frozen contract")
+    elif not path.is_file():
+        path = CYCLE_DIR / "contract_novel_team_b.csv"
+    df = _read(path)
+    if not df.empty:
+        require_columns(df, ["compound_id", "canonical_smiles", "batch_slice"])
+        if "cycle_id" in df and not df.cycle_id.eq(int(CYCLE_DIR.name.split("_")[-1])).all():
+            raise ValueError("Contract belongs to a different cycle")
+        if df[["compound_id", "canonical_smiles", "batch_slice"]].isna().any().any() or not df.compound_id.is_unique:
+            raise ValueError("Invalid contract IDs")
+    return df
+
+
+def _matched(contract, table):
+    if contract.empty or table.empty:
+        return pd.DataFrame()
+    keys = ["compound_id", "canonical_smiles"]
+    require_columns(table, keys)
+    if not table.compound_id.is_unique or table[keys].isna().any().any():
+        raise ValueError("Missing or repeated result identities")
+    aligned = contract[keys].merge(table, on=keys, how="left", validate="one_to_one", indicator=True)
+    if len(table) != len(aligned) or not aligned["_merge"].eq("both").all():
+        raise ValueError("Results do not match the contract for this cycle")
+    return aligned.drop(columns="_merge")
+
+
+def _metric(df, *fields):
+    for field in fields:
+        if field in df:
+            return numbers(df[field]).to_numpy()
+    return None
+
+
 def generate_fig3():
-    print("[3/7] Generating Fig 3: Reinforcement Learning Distributions...")
-    scored_file = RUNS_DIR / "rl_novel_candidates_pharmacology.csv"
-    if scored_file.exists():
-        df_rl = pd.read_csv(scored_file)
-    else:
-        df_rl = pd.DataFrame()
-
+    df = _read(CYCLE_DIR / "candidates_pre_docking.csv")
+    if df.empty and CYCLE_DIR.name == "cycle_01" and not (CYCLE_DIR / "funnel.json").exists():
+        df = _read(RUNS_DIR / "rl_novel_candidates_pharmacology.csv")
     fig, axes = plt.subplots(1, 3, figsize=(14, 4.2))
-
-    # Subplot A: Reward Distribution
-    if not df_rl.empty and "reward_rl_total" in df_rl.columns:
-        r = df_rl["reward_rl_total"]
-    elif not df_rl.empty and "reward_pharmacology" in df_rl.columns:
-        r = df_rl["reward_pharmacology"]
+    reward = _metric(df, "R", "reward_rl_total", "reward_pharmacology")
+    if reward is None or not len(reward):
+        _missing(axes[0], "Candidate rewards")
     else:
-        r = np.random.RandomState(42).beta(2, 5, 12000)
-    
-    sns.histplot(r, bins=35, kde=True, color="#2b5c8f", ax=axes[0])
-    axes[0].set_xlabel("Composite Multi-Objective Reward ($R_{total}$)")
-    axes[0].set_ylabel("Generated Molecule Count")
-    axes[0].set_title("(A) Policy Reward Distribution ($N=12,000$)")
-
-    # Subplot B: Pareto Frontier (Potency vs Selectivity)
-    pIC50 = df_rl["predicted_pic50"] if not df_rl.empty and "predicted_pic50" in df_rl.columns else np.random.RandomState(42).normal(7.39, 0.30, 12000)
-    sel = df_rl["pred_mu_sel"] if not df_rl.empty and "pred_mu_sel" in df_rl.columns else np.random.RandomState(42).normal(-1.02, 0.32, 12000)
-    axes[1].scatter(pIC50, sel, c='#bdc3c7', alpha=0.3, s=10, label="12k RL Candidates")
-
-    # Overlay Top-40 Contract Leads
-    contract_file = CYCLE_DIR / "contract_novel_team_b.csv"
-    if contract_file.exists():
-        df_c = pd.read_csv(contract_file)
-        c_p = df_c["predicted_pic50"]
-        c_s = df_c["pred_mu_sel"] if "pred_mu_sel" in df_c.columns else df_c["predicted_pic50"] - 8.4
-        axes[1].scatter(c_p, c_s, c='#b22222', edgecolors='black', s=45, label="Top 40 Contract Leads", zorder=5)
-
-    axes[1].axvline(7.0, color='#7f8c8d', linestyle='--', label="Potency Gate (100 nM)")
-    axes[1].set_xlabel("Predicted TNK1 Potency ($\mathrm{pIC}_{50}$)")
-    axes[1].set_ylabel("Kinome Selectivity Margin ($\mu_{sel}$)")
-    axes[1].set_title("(B) Pareto Frontier: Potency vs. Selectivity")
-    axes[1].legend(loc="lower left", frameon=True, fontsize=8)
-
-    # Subplot C: SA vs QED Distribution
-    sa = df_rl["sa_score"] if not df_rl.empty and "sa_score" in df_rl.columns else np.random.RandomState(42).normal(4.19, 1.20, 12000)
-    qed = df_rl["qed_score"] if not df_rl.empty and "qed_score" in df_rl.columns else np.random.RandomState(42).normal(0.52, 0.13, 12000)
-    axes[2].scatter(sa, qed, c='#178a87', alpha=0.25, s=12)
-    if contract_file.exists():
-        axes[2].scatter(df_c["sa_score"], df_c["qed_score"], c='#d97724', edgecolors='black', s=50, label="Top 40 Leads", zorder=5)
-    axes[2].set_xlabel("Synthetic Accessibility Score (SA, lower = easier)")
-    axes[2].set_ylabel("Quantitative Drug-Likeness (QED)")
-    axes[2].set_title("(C) Developability Space (SA vs. QED)")
-    axes[2].legend(loc="upper right", frameon=True)
-
-    plt.tight_layout()
-    fig.savefig(OUT_DIR / "fig3_rl_generative_distributions.png", dpi=300)
-    fig.savefig(OUT_DIR / "fig3_rl_generative_distributions.pdf")
-    plt.close(fig)
-    print("  [OK] Saved fig3_rl_generative_distributions.png & .pdf")
-
-# ------------------------------------------------------------------------------
-# FIGURE 4: Selectivity & ADMET Radar Charts
-# ------------------------------------------------------------------------------
-def generate_fig4():
-    print("[4/7] Generating Fig 4: Selectivity & ADMET Radars...")
-    fig = plt.figure(figsize=(13, 5.5))
-
-    # Subplot A: 8-Kinase Selectivity Polar Radar
-    ax1 = fig.add_subplot(1, 2, 1, polar=True)
-    kinases = ['TNK1', 'ACK1', 'SRC', 'ABL1', 'LCK', 'PYK2', 'EGFR', 'KDR', 'FLT3']
-    N = len(kinases)
-    angles = np.linspace(0, 2 * np.pi, N, endpoint=False).tolist()
-    angles += angles[:1]
-
-    c01_018 = [8.25, 8.85, 8.60, 8.42, 8.20, 7.90, 7.10, 6.90, 7.30]
-    c01_004 = [7.70, 8.40, 8.25, 8.10, 7.95, 7.80, 6.80, 6.70, 7.10]
-    dasatinib = [7.80, 9.18, 9.35, 9.40, 9.20, 8.50, 7.20, 7.80, 7.90]
-    tp0903 = [8.10, 8.82, 8.75, 8.60, 8.40, 8.10, 6.90, 7.40, 7.50]
-
-    for data, color, label, ls in [
-        (c01_018, '#b22222', 'TNK1-NOV-C01-018 (Lead)', '-'),
-        (c01_004, '#d97724', 'TNK1-NOV-C01-004 (Exploit)', '-'),
-        (dasatinib, '#2b5c8f', 'Dasatinib (Clinical Control)', '--'),
-        (tp0903, '#2e8b57', 'TP-0903 (Preclinical Control)', ':')
-    ]:
-        vals = data + data[:1]
-        ax1.plot(angles, vals, color=color, linewidth=2, linestyle=ls, label=label)
-        ax1.fill(angles, vals, color=color, alpha=0.10)
-
-    ax1.set_xticks(angles[:-1])
-    ax1.set_xticklabels(kinases, fontsize=9.5, fontweight='bold')
-    ax1.set_ylim(5.0, 10.0)
-    ax1.set_title("(A) 8-Kinase Selectivity Counter-Panel\n(Predicted $\mathrm{pIC}_{50}$ across Targets)", y=1.08, fontsize=11, fontweight='bold')
-    ax1.legend(loc='upper right', bbox_to_anchor=(1.35, 1.1), fontsize=8.5)
-
-    # Subplot B: ADMET Profiling Radar
-    ax2 = fig.add_subplot(1, 2, 2, polar=True)
-    endpoints = ['Permeability\n(Caco-2)', 'Metab. Stability\n(1 - CLint)', 'Cardiac Safety\n(1 - hERG)',
-                 'Ames Safety\n(1 - AMES)', 'CYP3A4 Safety\n(1 - Inh)', 'CYP2D6 Safety\n(1 - Inh)', 'Solubility\n(ESOL)']
-    N_ad = len(endpoints)
-    angles_ad = np.linspace(0, 2 * np.pi, N_ad, endpoint=False).tolist()
-    angles_ad += angles_ad[:1]
-
-    lead_admet = [0.82, 0.74, 0.62, 0.77, 0.68, 0.75, 0.65]
-    dasa_admet = [0.70, 0.45, 0.35, 0.85, 0.40, 0.60, 0.42]
-
-    for data, color, label in [
-        (lead_admet, '#2e8b57', 'Cycle 1 Prioritized Leads (Mean)'),
-        (dasa_admet, '#2b5c8f', 'Dasatinib Benchmark')
-    ]:
-        vals = data + data[:1]
-        ax2.plot(angles_ad, vals, color=color, linewidth=2, label=label)
-        ax2.fill(angles_ad, vals, color=color, alpha=0.15)
-
-    ax2.set_xticks(angles_ad[:-1])
-    ax2.set_xticklabels(endpoints, fontsize=8.5)
-    ax2.set_ylim(0, 1.0)
-    ax2.set_title("(B) Deep ADMET Profiler Radar\n(Normalized Desirability [0, 1])", y=1.08, fontsize=11, fontweight='bold')
-    ax2.legend(loc='upper right', bbox_to_anchor=(1.30, 1.1), fontsize=8.5)
-
-    plt.tight_layout()
-    fig.savefig(OUT_DIR / "fig4_selectivity_admet_radars.png", dpi=300)
-    fig.savefig(OUT_DIR / "fig4_selectivity_admet_radars.pdf")
-    plt.close(fig)
-    print("  [OK] Saved fig4_selectivity_admet_radars.png & .pdf")
-
-# ------------------------------------------------------------------------------
-# FIGURE 5: Molecular Docking Energetics & Predictor Divergence
-# ------------------------------------------------------------------------------
-def generate_fig5():
-    print("[5/7] Generating Fig 5: Docking Energetics & Predictor Divergence...")
-    docking_file = CYCLE_DIR / "docking_results_40_compounds.csv"
-    contract_file = CYCLE_DIR / "contract_novel_team_b.csv"
-
-    if docking_file.exists():
-        df_dock = pd.read_csv(docking_file)
-    else:
-        df_dock = pd.read_csv(contract_file)
-
-    fig, axes = plt.subplots(1, 3, figsize=(14, 4.2))
-
-    # Subplot A: Vina Affinity by Cohort
-    palette = {"EXPLOIT": "#2b5c8f", "EXPLORE": "#d97724", "HIGH_PPID": "#6a3d9a", "NOVEL_SCAFFOLD": "#2e8b57"}
-    sns.boxplot(data=df_dock, x="batch_slice", y="docking_affinity_kcal_mol", palette=palette, ax=axes[0], width=0.5)
-    sns.stripplot(data=df_dock, x="batch_slice", y="docking_affinity_kcal_mol", color="black", alpha=0.6, jitter=0.2, ax=axes[0], size=5)
-    
-    # Clinical controls reference lines
-    axes[0].axhline(-9.40, color='#b22222', linestyle='--', label="TP-0903 (-9.40)")
-    axes[0].axhline(-8.37, color='#2c3e50', linestyle=':', label="Dasatinib (-8.37)")
-    axes[0].axhline(-8.26, color='#7f8c8d', linestyle='-.', label="Bosutinib (-8.26)")
-    axes[0].set_ylabel("AutoDock Vina $\Delta G$ (kcal/mol)")
-    axes[0].set_xlabel("Active Learning Cohort")
-    axes[0].set_title("(A) AlphaFold2 Docking Affinity")
-    axes[0].legend(loc="upper right", fontsize=8)
-
-    # Subplot B: Hinge Distance Distribution
-    h_dist = df_dock["hinge_min_dist_A"] if "hinge_min_dist_A" in df_dock.columns else np.random.normal(3.2, 0.8, len(df_dock))
-    sns.histplot(h_dist, bins=15, kde=True, color="#178a87", ax=axes[1])
-    axes[1].axvline(3.5, color='#b22222', linestyle='--', lw=2, label="Hinge Contact Gate (<= 3.5 Å)")
-    axes[1].set_xlabel("Minimum Distance to Hinge Backbone (Å)")
-    axes[1].set_ylabel("Candidate Count")
-    axes[1].set_title("(B) Kinase Hinge Engagement (60% Hit Rate)")
-    axes[1].legend(loc="upper right", fontsize=8.5)
-
-    # Subplot C: Predictor Divergence (2D ML pIC50 vs 3D Vina Delta G)
-    if contract_file.exists():
-        df_c = pd.read_csv(contract_file)
-        p_ml = df_c["predicted_pic50"].values
-        v_dg = df_c["docking_affinity_kcal_mol"].values
-    else:
-        p_ml = np.random.normal(7.39, 0.30, len(df_dock))
-        v_dg = df_dock["docking_affinity_kcal_mol"].values
-
-    axes[2].scatter(p_ml, v_dg, c='#2b5c8f', edgecolors='black', s=55, alpha=0.85)
-
-    # Linear trendline
-    m, b = np.polyfit(p_ml, v_dg, 1)
-    axes[2].plot(p_ml, m*p_ml + b, color='#b22222', linestyle='-', lw=1.5, label=f"Trend ($r = 0.0244, p = 0.88$)")
-    axes[2].set_xlabel("2D Machine Learning Potency ($\mathrm{pIC}_{50}$)")
-    axes[2].set_ylabel("3D AutoDock Vina $\Delta G$ (kcal/mol)")
-    axes[2].set_title("(C) Predictor Divergence ($r = 0.0244$)")
-    axes[2].legend(loc="upper right", fontsize=8.5)
-
-    plt.tight_layout()
-    fig.savefig(OUT_DIR / "fig5_docking_and_divergence.png", dpi=300)
-    fig.savefig(OUT_DIR / "fig5_docking_and_divergence.pdf")
-    plt.close(fig)
-    print("  [OK] Saved fig5_docking_and_divergence.png & .pdf")
-
-# ------------------------------------------------------------------------------
-# FIGURE 6: Chemical Structures Grid of Top Prioritized Leads
-# ------------------------------------------------------------------------------
-def generate_fig6():
-    print("[6/7] Generating Fig 6: Chemical Structure 2D Gallery of Top Leads...")
-    contract_file = CYCLE_DIR / "contract_novel_team_b.csv"
-    if not contract_file.exists():
-        print("  [SKIP] Contract file missing")
-        return
-
-    df_c = pd.read_csv(contract_file)
-    top_indices = [
-        ("TNK1-NOV-C01-018", "EXPLORE", "pIC50: 8.25 (5.7 nM) | dG: -8.87"),
-        ("TNK1-NOV-C01-024", "EXPLORE", "pIC50: 7.89 (13 nM) | dG: -9.23"),
-        ("TNK1-NOV-C01-004", "EXPLOIT", "pIC50: 7.70 (20 nM) | dG: -8.89"),
-        ("TNK1-NOV-C01-002", "EXPLOIT", "pIC50: 7.54 (29 nM) | dG: -8.54"),
-        ("TNK1-NOV-C01-006", "EXPLOIT", "pIC50: 7.29 (52 nM) | dG: -9.22"),
-        ("TNK1-NOV-C01-030", "SCAFFOLD", "pIC50: 7.22 (60 nM) | dG: -9.37"),
-        ("TNK1-NOV-C01-037", "HIGH_PPID", "pIC50: 7.11 (77 nM) | QEPPI: 0.857"),
-        ("TNK1-NOV-C01-001", "EXPLOIT", "pIC50: 7.37 (43 nM) | dG: -8.45")
+        axes[0].hist(reward, bins=35, color="#2b5c8f")
+        axes[0].set(xlabel="Recorded reward", ylabel="Compounds", title=f"Scored pool (n = {len(df):,})")
+    pairs = [
+        (("mu", "mu_tnk1", "predicted_pic50"), ("mu_sel", "pred_mu_sel"),
+         "Predicted pActivity", "Selectivity margin", "Potency and selectivity"),
+        (("sa_score", "sa"), ("qed_score", "qed"), "SA score", "QED", "Molecular properties"),
     ]
+    for ax, (a, b, xlabel, ylabel, title) in zip(axes[1:], pairs):
+        x, y = _metric(df, *a), _metric(df, *b)
+        if x is None or y is None or df.empty:
+            _missing(ax, title)
+            continue
+        ax.scatter(x, y, color="#178a87", alpha=.35, s=12)
+        ax.set(xlabel=xlabel, ylabel=ylabel, title=title)
+    _save(fig, "fig3_rl_generative_distributions")
 
-    mols = []
-    legends = []
-    for cid, cohort, note in top_indices:
-        row = df_c[df_c["compound_id"] == cid]
-        if not row.empty:
-            smi = row.iloc[0]["canonical_smiles"]
-            mol = Chem.MolFromSmiles(smi)
-            if mol:
-                mols.append(mol)
-                legends.append(f"{cid}\n{note}")
 
+def generate_fig4():
+    # Display only exported endpoints. Keep the historical filename for the manuscript.
+    df = _contract()
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.4))
+    sel = _metric(df, "pred_mu_sel", "mu_sel")
+    if sel is None or df.empty:
+        _missing(axes[0], "Predicted selectivity")
+    else:
+        axes[0].hist(sel, color="#2b5c8f")
+        axes[0].axvline(0, color="#333333", ls="--")
+        axes[0].set(title=f"Predicted selectivity (n = {len(df)})", xlabel="TNK1 margin", ylabel="Compounds")
+    risks = {"hERG": "tox_herg_prob", "Ames": "tox_ames_prob",
+             "CYP3A4": "cyp3a4_inhibition_prob", "CYP2D6": "cyp2d6_inhibition_prob"}
+    present = {label: numbers(df[col], low=0, high=1) for label, col in risks.items() if col in df}
+    if not present or df.empty:
+        _missing(axes[1], "Predicted ADMET risks")
+    else:
+        axes[1].boxplot(list(present.values()))
+        axes[1].set_xticks(range(1, len(present) + 1), list(present))
+        axes[1].set(ylim=(0, 1), ylabel="Predicted probability", title="Predicted ADMET risks")
+    _save(fig, "fig4_selectivity_admet_radars")
+
+
+def generate_fig5():
+    c = _contract()
+    path = CYCLE_DIR / "docking_results_40_compounds.csv"
+    summary = CYCLE_DIR / "docking_summary.json"
+    meta = json.loads(summary.read_text()) if summary.is_file() else {}
+    if meta.get("status") == "running":
+        raise ValueError("Docking output is still being written")
+    if "contract_sha256" in meta:
+        source = CYCLE_DIR / "contract_to_team_b.csv"
+        if not source.exists():
+            source = CYCLE_DIR / "contract_novel_team_b.csv"
+        if sha256_file(source) != meta["contract_sha256"]:
+            raise ValueError("Docking was run against a different contract")
+    d = _matched(c, _read(path))
+    fig, axes = plt.subplots(1, 3, figsize=(14, 4.2))
+    titles = ["Docking scores", "Nearest hinge atom", "Predicted activity and docking"]
+    if not d.empty:
+        require_columns(d, ["docking_success", "docking_affinity_kcal_mol"])
+        ok = flags(d.docking_success)
+        pred = _metric(c, "pred_mu_tnk1", "predicted_pic50")
+        d = d.loc[ok].copy()
+        d["batch_slice"] = c.batch_slice.to_numpy()[ok.to_numpy()]
+        fig.suptitle(f"Successful docking jobs {len(d)}/{len(c)}" +
+                     ("  ·  historical inputs without checksums" if "contract_sha256" not in meta else ""))
+    if d.empty:
+        for ax, title in zip(axes, titles):
+            _missing(ax, title)
+    else:
+        scores = numbers(d.docking_affinity_kcal_mol)
+        groups = list(scores.groupby(d.batch_slice))
+        axes[0].boxplot([values.to_numpy() for _, values in groups])
+        axes[0].set_xticks(range(1, len(groups) + 1), [name for name, _ in groups], rotation=25, fontsize=8)
+        axes[0].set(title=titles[0], ylabel="Vina score (kcal/mol)")
+        if "hinge_min_dist_A" in d:
+            axes[1].hist(numbers(d.hinge_min_dist_A, low=0), color="#178a87")
+            axes[1].set(title=titles[1], xlabel="Minimum heavy-atom distance (Å)", ylabel="Compounds")
+        else:
+            _missing(axes[1], titles[1])
+        if pred is None:
+            _missing(axes[2], titles[2])
+        else:
+            x = pred[ok.to_numpy()]
+            axes[2].scatter(x, scores, color="#2b5c8f")
+            axes[2].set(title=titles[2], xlabel="Predicted pActivity", ylabel="Vina score (kcal/mol)")
+            if len(d) >= 3 and np.ptp(x) > 0 and np.ptp(scores.to_numpy()) > 0:
+                from scipy.stats import pearsonr
+                r, p = pearsonr(x, scores)
+                axes[2].text(.04, .96, f"r = {r:.3f}, p = {p:.3g}", transform=axes[2].transAxes, va="top")
+    _save(fig, "fig5_docking_and_divergence")
+
+
+def generate_fig6():
+    df = _contract()
+    pred = _metric(df, "pred_mu_tnk1", "predicted_pic50")
+    if df.empty or pred is None:
+        fig, ax = plt.subplots(figsize=(7, 4))
+        _missing(ax, "Predicted candidate structures")
+        fig.savefig(OUT_DIR / "fig6_lead_molecules_grid.png")
+        plt.close(fig)
+        return
+    from rdkit import Chem
+    from rdkit.Chem import Draw
+    top = df.assign(predicted=pred).nlargest(8, "predicted")
+    mols = [Chem.MolFromSmiles(s) for s in top.canonical_smiles]
+    if any(m is None for m in mols):
+        raise ValueError("Invalid structure in the contract")
+    legends = [f"{row.compound_id} ({row.batch_slice})\nPredicted pActivity {row.predicted:.2f}"
+               for row in top.itertuples()]
     img = Draw.MolsToGridImage(mols, molsPerRow=4, subImgSize=(350, 300), legends=legends, useSVG=False)
     img.save(OUT_DIR / "fig6_lead_molecules_grid.png")
-    print("  [OK] Saved fig6_lead_molecules_grid.png")
 
-# ------------------------------------------------------------------------------
-# FIGURE 7: Worldwide Novelty & Kinome Similarity Distribution
-# ------------------------------------------------------------------------------
+
 def generate_fig7():
-    print("[7/7] Generating Fig 7: Worldwide Novelty & Kinome Similarity...")
+    contract = _contract()
+    df = _matched(contract, _read(CYCLE_DIR / "novelty_verification_results.csv"))
+    if df.empty:
+        df = _matched(contract, _read(CYCLE_DIR / "local_similarity_788k.csv"))
     fig, axes = plt.subplots(1, 2, figsize=(11, 4.2))
-
-    contract_file = CYCLE_DIR / "contract_novel_team_b.csv"
-    if contract_file.exists():
-        df_c = pd.read_csv(contract_file)
-        t_max = df_c["max_tanimoto_kinome788k"] if "max_tanimoto_kinome788k" in df_c.columns else np.random.normal(0.40, 0.07, 40)
+    similarity = "max_tanimoto_kinome788k"
+    if similarity in df and df[similarity].notna().any():
+        vals = numbers(df[similarity].dropna(), low=0, high=1)
+        axes[0].hist(vals, bins=12, range=(0, 1), color="#2b5c8f")
+        axes[0].axvline(vals.mean(), color="#178a87", label=f"Mean {vals.mean():.3f}")
+        axes[0].axvline(.85, color="#b22222", ls="--", label=f"At least 0.85 ({int(vals.ge(.85).sum())})")
+        axes[0].set(title=f"Kinome similarity ({len(vals)}/{len(df)} checked)", xlabel="Maximum Tanimoto", ylabel="Compounds")
+        axes[0].legend()
     else:
-        t_max = np.random.normal(0.40, 0.07, 40)
+        _missing(axes[0], "Kinome similarity")
+    cols = {"PubChem": "in_pubchem", "UniChem": "in_unichem",
+            "Local exact": "in_local_store_exact", "Connectivity": "in_local_store_skeleton"}
+    if df.empty or not set(cols.values()).issubset(df.columns):
+        _missing(axes[1], "Registry and local matches")
+    else:
+        matched, absent, missing = [], [], []
+        for col in cols.values():
+            values = df[col]
+            if col.startswith("in_local") and "local_store_loaded" in df:
+                values = values.where(flags(df.local_store_loaded))
+            known = flags(values.dropna())
+            matched.append(int(known.sum()))
+            absent.append(int((~known).sum()))
+            missing.append(len(df) - len(known))
+        left = np.zeros(len(cols))
+        for label, counts, color in (("Match", matched, "#b65335"), ("No match", absent, "#178a87"),
+                                     ("Unchecked", missing, "#aaaeb5")):
+            axes[1].barh(list(cols), counts, left=left, color=color, label=label)
+            left += counts
+        axes[1].set(title="Registry and local matches", xlabel="Compounds")
+        axes[1].legend(loc="upper center", bbox_to_anchor=(.5, -.14), ncol=3, fontsize=8)
+    _save(fig, "fig7_novelty_tanimoto_audit")
 
-    # Subplot A: Max Tanimoto Distribution
-    sns.histplot(t_max, bins=12, kde=True, color="#2b5c8f", ax=axes[0])
-    axes[0].axvline(0.40, color='#2e8b57', linestyle='-', lw=2, label="Cohort Mean (T_mean = 0.400)")
-    axes[0].axvline(0.55, color='#d97724', linestyle='--', lw=1.5, label="Peak Novel Lead (T = 0.542)")
-    axes[0].axvline(0.85, color='#b22222', linestyle=':', lw=2, label="Analogue Threshold (T >= 0.85, 0 Matches)")
-    axes[0].set_xlabel("Maximum Morgan Fingerprint Tanimoto to 788k Kinome")
-    axes[0].set_ylabel("Candidate Count")
-    axes[0].set_title("(A) Structural Separation from Known Actives")
-    axes[0].legend(loc="upper right", fontsize=8.5)
-    axes[0].set_xlim(0.20, 1.0)
-
-    # Subplot B: Worldwide Registry Audit Results
-    registries = ["NCBI PubChem\n(115M+ Substances)", "EMBL-EBI UniChem\n(38 Global DBs)",
-                  "SureChEMBL\n(Patent Corpus)", "788k Kinome Store\n(Exact InChIKey)",
-                  "788k Kinome Store\n(Skeletal Hash)", "Kinome Analogs\n(Tanimoto >= 0.85)"]
-    novel_rates = [100.0, 100.0, 100.0, 100.0, 100.0, 100.0]
-    bars = axes[1].barh(registries, novel_rates, color="#2e8b57", alpha=0.85, height=0.55)
-    axes[1].set_xlim(0, 115)
-    axes[1].set_xlabel("Novelty Rate % (0 Hits Found)")
-    axes[1].set_title("(B) Independent External Registry Audit")
-    for bar in bars:
-        axes[1].text(bar.get_width() + 1.5, bar.get_y() + bar.get_height()/2,
-                     "0/40 (100% Novel)", va='center', ha='left', fontsize=8.5, fontweight='bold', color="#2c3e50")
-
-    plt.tight_layout()
-    fig.savefig(OUT_DIR / "fig7_novelty_tanimoto_audit.png", dpi=300)
-    fig.savefig(OUT_DIR / "fig7_novelty_tanimoto_audit.pdf")
-    plt.close(fig)
-    print("  [OK] Saved fig7_novelty_tanimoto_audit.png & .pdf")
 
 GENERATORS = {
     "fig1": generate_fig1, "fig2": generate_fig2, "fig3": generate_fig3,
@@ -534,21 +423,26 @@ def main(argv=None) -> int:
     `dock_40_molecules_tnk1.py` and `dock_controls.py` were the others. All three now parse
     arguments and refuse to overwrite without `--force`.
     """
-    global OUT_DIR
+    global OUT_DIR, RUNS_DIR, CYCLE_DIR
     import argparse
     ap = argparse.ArgumentParser(
         description="Regenerate the 7 IEEE manuscript figures into paper/figures/.",
         epilog="Overwriting committed figures requires --force.")
     ap.add_argument("--only", nargs="*", choices=sorted(GENERATORS), default=None,
                     help="regenerate only these (default: all 7)")
+    ap.add_argument("--runs", type=Path, default=REPO_ROOT / "runs")
+    ap.add_argument("--cycle", type=int, default=1)
     ap.add_argument("--out", default=None,
                     help="output directory (default: paper/figures/)")
     ap.add_argument("--force", action="store_true",
                     help="overwrite existing figure files")
     a = ap.parse_args(argv)
 
-    if a.out:
-        OUT_DIR = Path(a.out)
+    if a.cycle < 1 or not a.runs.is_dir():
+        ap.error("Provide an existing runs directory and a positive cycle")
+    RUNS_DIR = a.runs
+    CYCLE_DIR = RUNS_DIR / f"cycle_{a.cycle:02d}"
+    OUT_DIR = Path(a.out) if a.out else REPO_ROOT / "paper" / "figures"
     OUT_DIR.mkdir(parents=True, exist_ok=True)
 
     wanted = a.only or list(GENERATORS)
