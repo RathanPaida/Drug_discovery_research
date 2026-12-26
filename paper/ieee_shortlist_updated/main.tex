@@ -1,0 +1,173 @@
+\documentclass[journal]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,booktabs,graphicx,cite,url}
+\newtheorem{theorem}{Theorem}
+\newtheorem{corollary}{Corollary}
+\newcommand{\ic}{IC$_{50}$}
+\newcommand{\kd}{$K_{\rm d}$}
+\newcommand{\pos}[1]{[#1]_{+}}
+\newcommand{\ad}{\mathcal{D}}
+\newcommand{\pool}{\mathcal{P}}
+\newcommand{\base}{\mathcal{B}}
+\newcommand{\listset}{\mathcal{S}}
+\newcommand{\eligible}{\mathcal{E}}
+\newcommand{\fig}[1]{\includegraphics[width=\linewidth]{figures/#1.pdf}}
+\setlength{\emergencystretch}{1.5em}
+\begin{document}
+\title{When Can Reranking Repair a Molecular Shortlist?\\Score, Diversity and Measured Activity Across Kinase Targets}
+\author{Anonymous Authors}
+\markboth{IEEE-Style Research Manuscript, Draft for Author Review}{Repairing Molecular Shortlists}
+\maketitle
+\begin{abstract}
+A molecular library can contain many active compounds yet fail to support a diverse shortlist. We distinguish the number of hits in the pool, the maximum compatible with group caps and the number recovered by a ranking. We derive an exact score frontier for fixed-size lists and a sampling test for early detection of infeasibility. Across 40 kinase targets and five scaffold holdouts, only two of 200 primary top-20 lists missed a quota of 15 measured hits. Both were repairable with label knowledge. In an exploratory 60-entry acquisition comparison, selecting across scaffolds reduced infeasibility from 15.5\% to 1.5\% at a $\mathrm{pIC}_{50}$ threshold of seven. At nine, infeasibility increased from 93.0\% to 96.0\%. In five of 15 external assay tasks, too few actives existed to reach the quota under any ranking. A separate TNK1 generation study illustrates how predicted selectivity can remain insufficient despite reward improvement. No TNK1 inhibitor was experimentally validated.
+\end{abstract}
+\begin{IEEEkeywords}
+Applicability domain, constrained selection, drug discovery, molecular generation, reinforcement learning, scaffold diversity.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\IEEEPARstart{A}{fter} a molecular generator has produced a library, investigators can change the scoring rule, diversify the shortlist or generate another library. A disappointing screen alone does not establish which intervention could help. If suitable entries are plentiful but rank poorly, reranking could recover them. If only a few exist or most share one scaffold, even an optimal ranking may be unable to satisfy the requested quota.
+
+We first study this distinction on retrospective kinase measurements with labels hidden during ranking. We then examine acquisition policies and external screening tasks. An oracle that sees the labels supplies an upper bound on what reranking could achieve. The difference between this bound and an actual list measures headroom, without implying that a deployable algorithm could identify all the hits.
+
+Our companion case study is a computational campaign for tyrosine kinase non-receptor 1 (TNK1). Experimental work has already characterized TNK1 regulation and inhibition by TP-5801 \cite{chan}. Here the question is how much evidence a model-based shortlist supplies for its own selection objectives. No compound was tested for TNK1 inhibition in this study.
+
+Prediction methods can combine structural and semantic representations to estimate drug--target relationships \cite{chun}. In reinforcement learning (RL), such a predictor can also shape the distribution of molecules that will later be scored \cite{olive,reinvent}. Memory-based methods address repeated sampling of related structures \cite{blaschke}. Work on predictor exploitation and multiobjective reward design illustrates why high scores require careful interpretation \cite{langevin,yoshi}. These observations motivate a separate examination of the final selection step.
+
+Directed sphere exclusion selects diverse compounds \cite{dise}. The OPDiv preprint optimizes top-$k$ scores under a diversity threshold \cite{opdiv}. Our objective is to preserve an existing list while meeting a quota under disjoint scaffold caps. These caps cannot encode arbitrary pairwise similarity conflicts.
+
+Prior work on constrained ranking and matroid optimization treats more general problems involving multiple properties, rank positions or intersecting sets \cite{celis,lendl}. We consider a restricted setting that is common in retrospective screening. A baseline list already exists, scaffold groups are disjoint, and each entry either meets a fixed criterion or does not. Investigators want to know whether a quota is feasible and, if so, how many selections must change. A generic integer program can answer each query. A direct count formula makes the dependence on scaffold concentration and overlap visible.
+
+Greedy matroid optimization \cite{edmonds} connects this problem to minimum-cost bases with a prescribed color count \cite{gabow}. Give each outsider cost one and each baseline member cost zero, then color eligible entries red. Minimizing over feasible red counts at least $q$ recovers our objective. The two binary criteria also fall within biobjective matroid optimization \cite{gorski} and related discrete convex work \cite{fukuda}.
+
+Our contribution is an audit that quantifies the tradeoff among replacements, retained score and hit count. We give two exact computations, compare their objectives with constrained ranking and pairwise exclusion, and identify a dependence of feasibility on the activity threshold in retrospectively sampled libraries. We also investigate whether partial group labels can establish infeasibility before a full census. The underlying binary matroid problem has established precedents. We claim no priority for its general solution.
+\section{A Shortlist Audit With Exact Guarantees}
+\subsection{Problem definition}
+Let $\pool$ be a finite pool partitioned into $G$ disjoint groups. In our application the groups are molecular scaffolds. Let $\base\subseteq\pool$ be an existing list of size $k$, and let $\eligible\subseteq\pool$ mark entries satisfying a fixed binary condition. We call these entries eligible for the mathematical problem. Their eligibility need not imply experimental activity.
+
+We seek a revised list $\listset$ of size $k$ with at most $c$ items per group and at least $q$ eligible items. Each replacement removes one baseline item and adds one new item. Our loss is
+\begin{equation}
+  d(\listset,\base)=k-|\listset\cap\base|
+                  =\tfrac{1}{2}|\listset\mathbin{\triangle}\base|.
+\end{equation}
+We consider integer $c\geq1$ and $0\leq q\leq k$. Within group $g$, let $n_g,e_g,b_g,a_g$ count total items, eligible items, baseline items and eligible baseline items, respectively. All four counts refer to the same fixed pool.
+
+\subsection{Capacity and minimum turnover}
+Define the following summaries, with $\pos{x}=\max(0,x)$:
+\begin{align}
+ N&=\sum_g\min(n_g,c), & E&=\sum_g\min(e_g,c),\\
+ B&=\sum_g\min(b_g,c), & A&=\sum_g\min(a_g,c),\\
+ L&=k-B, & U&=\sum_g\min(e_g-a_g,\pos{c-b_g}).
+\end{align}
+Here $L$ counts the replacements forced by the cap alone. The quantity $U$ counts eligible nonbaseline items that can occupy spare group capacity without displacing a retained baseline item. All summaries depend on $c$.
+
+\begin{theorem}\label{thm:main}
+A list exists if and only if $N\geq k$ and $E\geq q$. For a feasible query the minimum number of replacements is
+\begin{equation}\label{eq:turn}
+ d^*(q,c)=L+\pos{q-A-\min(L,U)}.
+\end{equation}
+The largest attainable eligible count is $\min(k,E)$ when $N\geq k$.
+\end{theorem}
+
+\begin{IEEEproof}
+No list can use more than $N$ entries or more than $E$ eligible entries. Conversely, choose any $q$ eligible entries respecting the caps by drawing from the $\min(e_g,c)$ available positions per group. Because the residual capacity is $N-q$, the remaining $k-q$ positions can be filled. This also proves the maximum-count statement.
+
+For the turnover lower bound, a list with $d$ replacements retains at most $B$ baseline items. Thus $d\geq L$. At most $A$ retained items are eligible, and at most $d$ added items are eligible. Consequently $q\leq A+d$. Let $r_g$ count the retained baseline items in group $g$. The number of eligible additions there cannot exceed
+\begin{align}
+ &\min(e_g-a_g,c-r_g)\nonumber\\
+ &\quad\leq\min(e_g-a_g,\pos{c-b_g})+\min(b_g,c)-r_g.
+\end{align}
+Summing and using $\sum_g r_g=k-d$ bounds eligible additions by $U+d-L$. Hence $q\leq A+U+d-L$. Combining the three lower bounds gives
+\begin{equation}
+ d\geq\max\{L,q-A,L+q-A-U\},
+\end{equation}
+which equals the right side of \eqref{eq:turn}.
+
+For attainment, first keep $\min(b_g,c)$ original entries in each group, giving priority to eligible entries. This leaves $B$ items, including $A$ eligible ones. There are $L$ unfilled places in the list. Put $h=\pos{q-A}$. Add $m=\min(h,L,U)$ eligible outsiders into free group slots.
+
+If $h\leq m$, fill any remaining list positions respecting the caps. If $h>m$, then either all list positions are filled or all spare slots for eligible outsiders have been used. In the latter case, while list positions remain open, any group with unused eligible capacity has a noneligible retained item that can be exchanged locally. In the full-list case, an unused eligible item in a group below cap can replace any noneligible retained item. An eligible item in a full group can replace a noneligible retained item there whenever the group has fewer than $\min(e_g,c)$ eligible items.
+
+To see that these operations suffice, the current eligible count is below $q\leq E$, so some group has fewer eligible items than its eligible capacity. In a full group this implies a local exchange. In a group with space, either the list is full and a noneligible item exists since $q\leq k$, or the initial free-slot step would not have ended. Each exchange replaces one retained noneligible item with an eligible outsider. No added eligible item is removed. After $h-m$ exchanges the quota is met. Fill any unused list positions using the remaining capacity. The turnover is $L+h-m$, attaining the bound.
+\end{IEEEproof}
+
+\begin{corollary}\label{cor:cap}
+With no effective cap, the minimum turnover is $\pos{q-|\base\cap\eligible|}$ for every feasible quota. For fixed $c$, the feasible turnover curve is flat until $q=A+\min(L,U)$, then increases by one replacement per additional required item, truncated at the feasible endpoint.
+\end{corollary}
+\begin{IEEEproof}
+For $c\geq k$, $L=0$ and $A=|\base\cap\eligible|$. The general slope statement follows from \eqref{eq:turn}.
+\end{IEEEproof}
+
+\input{rank}
+\subsection{Algorithm and scope}
+\begin{table}[!t]
+\caption{Count-based audit for one group cap}
+\label{tab:algorithm}
+\centering\small
+\begin{tabular}{@{}p{.95\linewidth}@{}}
+\toprule
+\textbf{Input.} Group labels, baseline and eligibility flags, cap $c$, list size $k$ and integer quotas $q$.\\
+\midrule
+1. Count $(n_g,e_g,b_g,a_g)$ in a single pass by group.\\
+2. Sum the capped counts and spare capacity to obtain $N,E,B,A,U$. Set $L=k-B$.\\
+3. If $N<k$, report that the cap cannot fill the requested list. Otherwise report ceiling $\min(k,E)$.\\
+4. For each quota above the ceiling, return infeasible. For every other quota, return \eqref{eq:turn}.\\
+\bottomrule
+\end{tabular}
+\end{table}
+Table~\ref{tab:algorithm} requires expected $O(|\pool|)$ time to form a hash table of counts and $O(G)$ storage. Given the counts, one cap costs $O(G)$ time and each subsequent quota costs $O(1)$. The minimum cap for a fixed quota can be found by binary search because $N$ and $E$ are nondecreasing in $c$. The procedure does not optimize chemical quality within ties. Overlapping groups, several nonnested eligibility conditions and changes in predicted scores after selection fall outside the theorem.
+
+\subsection{Verification}
+We compared the rank expression and count implementation for all 1,501 quotas at 17 caps in each of three archived screens ($k=1,500$). All 76,551 comparisons agreed, including 73,087 infeasible queries. These are algebraically related checks. Separately, on the complete graph with four vertices, the rank expression agreed with direct enumeration of all 16 spanning trees for every three-edge baseline, eligibility set and quota (5,120 cases).
+
+We enumerated populations with one to seven entries, all nonempty baseline sizes, all group size partitions and all possible joint memberships up to relabeling. For each case we tested every cap through the largest group size and all quotas from zero to $k$. We enumerated all size-$k$ subsets and compared their optimal turnover or infeasibility with Theorem~\ref{thm:main}.
+
+For a separate check at full scale, we represented the four cells within group $g$ by integer variables bounded above by $a_g$, $b_g-a_g$, $e_g-a_g$ and $n_g-b_g-e_g+a_g$. We minimized the sum of the latter two variables across groups, imposing the list size, group caps and quota directly. We used SciPy's mixed-integer solver with zero relative optimality gap for 14 caps and four quotas per cap (0, 51, $E$, $E+1$). The formula was evaluated separately from this optimization.
+
+\input{multitarget}
+\section{TNK1 Generation Study Design}
+\subsection{Activity data and model evaluation}
+The frozen v3 archive contained 1,103,498 records for 448 kinases and 331,620 connectivity keys. Its source labels comprised 827,223 ChEMBL, 144,375 PubChem, 124,941 BindingDB, 3,723 Davis and 3,236 IUPHAR records. These numbers describe the archive. Each deployed model used its own eligible target records.
+
+Among 380 TNK1 observations, 208 were censored and 172 were exact. The latter included 105 \ic{} and 67 \kd{} measurements. We modeled pooled negative log molar activity and also reported performance by endpoint. Half-maximal inhibitory concentration and dissociation constant are different experimental quantities. Pooling them is an important limitation of the modeling target.
+
+The development partition contained 127 exact observations on 79 scaffolds. The 45 remaining exact observations formed a previously inspected historical set. Five outer scaffold folds \cite{yang} evaluated selection among a forest using Morgan count fingerprints \cite{rogers}, extremely randomized trees \cite{geurts} with fingerprints and 200 RDKit descriptors, a Tanimoto Gaussian process (GP) and combinations of their predictions. Inner selection used five grouped folds with three-fold grouped tuning where applicable. For internal validation of a combiner, the training features excluded the corresponding validation labels. The selection loss was root mean squared error (RMSE).
+
+We compared pooled outer predictions against a fixed 500-tree random forest \cite{breiman} using a feature fraction of 0.3 and a five-neighbor Tanimoto predictor. The fixed baselines were matched by connectivity, scaffold, fold and response. We resampled the 79 scaffolds with replacement 5,000 times to estimate sensitivity of the paired RMSE difference. This holds predictions fixed and excludes refitting uncertainty.
+
+We then separately evaluated two sources of variation in the fixed forest. First, we varied the tree seed on the frozen folds. Second, we fixed the tree seed at 42 and reassigned entire scaffolds to five folds. We allocated larger groups first to a least-loaded fold with random tie breaking. The 20 seeds were 42, 101, 202, 303, 404 and 501--515. These checks reuse the same observations and do not represent independent data sets.
+
+\subsection{Deployment, calibration and support}
+We held out 32 development observations by scaffold for calibration. On the other 95 observations, model selection chose extremely randomized trees. The eight comparator kinases were TNK2, SRC, ABL1, LCK, PTK2, EGFR, KDR and FLT3. Fingerprint forests were fitted separately for these kinases. We excluded calibration and test scaffolds across targets and quarantined one unparseable PTK2 record. The selected predictor, calibration and applicability references were checked for common fit identity, representation and dimensions before scoring.
+
+The target interval used $\hat y_T\pm 1.964s$, where $s$ combines disagreement between model families with a residual scale and the multiplier is a held-out quantile of standardized absolute errors for nominal 90\% coverage. This split calibration uses a held-out residual quantile \cite{lei} for the target alone. Coverage was not established for adaptively generated structures or differences between kinase predictions.
+
+Following distance-based applicability analysis \cite{sahigara}, we measured mean distance to five nearest fitting examples in two spaces: standardized Euclidean distance on 2,248 target input features, normalized by the square root of dimension, and Tanimoto distance on 2,048 Morgan count features. The deployed applicability rule required both distances to lie at or below their respective 95th percentiles from leave-one-out fitting distances. Let $\ad$ denote this set. We examined alternative percentiles and single-distance rules after the screen, keeping list membership fixed.
+
+The predicted margin was
+\begin{equation}
+ \Delta(x)=\hat y_T(x)-\max_{j=1,\ldots,8}\hat y_j(x).
+\end{equation}
+The original activity and selectivity criteria were $\hat y_T\geq6$ and $\Delta\geq1.5$. Our post hoc diagnostic set $\eligible=\{x\in\ad:\Delta(x)>0\}$ is intentionally weaker. It measures the overlap of two model properties without claiming a meaningful potency difference. It does not redefine the original success criterion.
+
+\subsection{Reinforcement learning and matched draws}
+A recurrent SMILES agent started from a quality-checked prior. The augmented likelihood objective followed \cite{olive,reinvent}:
+\begin{equation}
+ \mathcal L=\mathbb E_x[(\log p_0(x)+\sigma R(x)-\log p_\theta(x))^2].
+\end{equation}
+Here $p_0$ and $p_\theta$ are prior and agent probabilities. $R$ is a gated geometric mean of activity, selectivity, hinge features, applicability, synthetic accessibility and safety, with weights $(3,2.5,2,1,1.5,2.5)$. The soft applicability term uses only the target-input distance. The selectivity term penalizes marginal uncertainty and is centered on prior outputs. Its seed-42 center was $-2.740$ on the penalized scale. This relative objective does not enforce the absolute margin.
+
+Each run used 1,000 updates of 128 draws, replay capacity 100, replay batch 16 and a scaffold bucket of 25. The final 50 batches required at least 50\% unique strings and a scaffold-to-draw ratio of at least 25\%. At seed 42 and learning rate $10^{-4}$, reward scales 120 and 40 both failed these checks. The accepted configuration used $10^{-5}$ and scale 120. We repeated this setting on seeds 101, 202, 303 and 404. We report the adaptive choice explicitly and do not treat the rejected configurations as independent replications.
+
+For the matched comparison, we drew 2,048 strings from each of the agents trained with seeds 42, 101 and 202, its common prior and a random sample without replacement from a 787,283-entry reference library per seed. Evaluation seeds were 23,000 plus the training seed. All arms used the same deployed models and the seed-42 reward centers. We standardized and deduplicated by connectivity within each arm and seed. We summed reward on these distinct structures and divided by raw draws. Repeated or failed draws therefore added no reward. For profile counts we additionally excluded connectivity keys in the measured archive. Library and prior draws have different overlap with this archive. We report both distinct counts and yields after exclusion.
+
+\subsection{Large screen and ranking controls}
+The original seed-42 model supplied the primary large pool. Its first sampling budget yielded 167,690 distinct strings. Restarting with the identical model and sampling seed 1, we allowed four times as many attempts. The successful pass drew 1,008,128 strings in batches of 512 at temperature 1 to retain 200,000 distinct nonempty strings. We standardized structures, deduplicated connectivity keys and excluded measured archive entries.
+
+The profile required positive reward, predicted hERG and Ames probabilities at most 0.20 and 0.30, synthetic accessibility score \cite{ertl} at most 4.5, quantitative estimate of drug-likeness \cite{qed} at least 0.35, at most seven rotatable bonds and molecular weight at most 600 Da. A Tanimoto GP fitted on the same target training set provided an agreement check within one log unit. It was not an independent validation model.
+
+The baseline list used Pareto fronts over uncertainty-penalized target activity and selectivity, an absorption and metabolism score, applicability, synthetic accessibility and safety. We used nondominated sorting \cite{deb} with reward breaking ties, without running the NSGA-II evolutionary algorithm. The list was capped at 1,500 without imposing the two-distance rule or the absolute margin. Group labels used nonisomeric Murcko scaffolds \cite{murcko} with a connectivity-key fallback for empty scaffolds.
+
+We reconstructed the primary post-GP pool from archived scores and a CPU refit of the GP. We checked the accepted count and the presence of all 1,500 baseline entries. The largest absolute GP difference on these entries was below $5\times10^{-6}$ log units. The ten excluded identifiers were not separately archived, so exact reconstruction of every exclusion cannot be verified from counts alone.
+
+From this common pool we compared lists of 1,500 by reward, reward with the applicability or selectivity weight individually set to zero, and predicted margin. The remaining geometric weights were renormalized, with the original profile and gates fixed. These are reranking tests, not policy retraining. We also drew 10,000 uniform lists without replacement within each list using random seed 847. All scaffold caps in the mathematical audit were retrospective scenarios.
+\input{results}

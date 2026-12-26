@@ -1,0 +1,16 @@
+task,impossible,first_stop
+ADRB2,True,0.5
+ALDH1,False,1.0
+ESR1_ago,True,0.5
+ESR1_ant,False,1.0
+FEN1,False,1.0
+GBA,False,1.0
+IDH1,True,1.0
+KAT2A,False,1.0
+MAPK1,False,1.0
+MTORC1,False,1.0
+OPRK1,True,0.75
+PKM2,False,1.0
+PPARG,True,0.75
+TP53,False,1.0
+VDR,False,1.0

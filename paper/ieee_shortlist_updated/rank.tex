@@ -1,0 +1,18 @@
+\subsection{Connection to greedy matroid optimization}
+An alternative derivation explains the shape of the curve. Assume $N\ge k$. The sets respecting the group caps form a partition matroid. Truncation to size $k$ makes the admissible lists before imposing the quota its bases. Write $r$ for the truncated rank and set
+\[
+ H=r(\base\cap\eligible)+r(\base\cup\eligible).
+\]
+For any basis $S$, put $x=|S\cap\base|$ and $y=|S\cap\eligible|$. The sum $x+y$ counts members of the union once and members of the intersection a second time. Hence
+\[
+ x\le r(\base),\quad y\le r(\eligible),\quad x+y\le H.
+\]
+All integer points of the upper boundary between the two greedy endpoints are attainable. To see this, greedily accept independent elements in four blocks: the intersection, baseline only, eligible only, then the rest. Greedy attains the rank of each prefix \cite{edmonds}. Thus $x=r(\base)$ and $x+y=H$. Reversing the middle blocks instead gives $y=r(\eligible)$ and the same sum.
+
+Move between these orders by adjacent transpositions within the union outside the intersection. Each order still attains $H$. An element is accepted exactly when it increases the rank of its prefix. Only the two transposed elements can change acceptance, since all later prefix sets are unchanged. Their total number accepted stays fixed, so $x$ changes by at most one. This proves the integer boundary assertion even if the baseline violates the caps.
+
+Consequently for $0\le q\le r(\eligible)$ the optimum is
+\[
+ d^*=k-\min\{r(\base),H-q\}.
+\]
+For a group $g$ write $X_g=X\cap g$. Substitution of $r(X)=\min\{k,\sum_g\min(c,|X_g|)\}$ gives $r(\base)=B$, $r(\base\cap\eligible)=A$ and $r(\base\cup\eligible)=\min(k,B+U)$. Thus $H-B=A+\min(L,U)$, recovering Theorem~\ref{thm:main}. This argument uses standard greedy structure in a binary special case of biobjective matroid optimization \cite{gorski}.
