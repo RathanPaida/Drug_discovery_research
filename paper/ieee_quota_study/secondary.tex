@@ -1,0 +1,69 @@
+\section{When diversity limits actually bind}
+\subsection{Independent target split}
+A second analysis used a frozen multi-source kinase archive. We removed the 40 previously studied UniProt identifiers. We retained uncensored IC$_{50}$ records, grouped by target and connectivity key, took median log potency, and required one nonempty stored scaffold per key. Eligibility required 1,000 distinct keys, 100 scaffolds and 100 examples on either side of $\mathrm{pIC}_{50}=7$. All 48 remaining eligible targets entered the study. These data combine assay conditions and are unsuitable for inferring a common effect across targets.
+
+For seeds 42, 101, 202, 303 and 404, we permuted scaffolds and allocated whole groups to the test side until reaching at least 200 items, then sampled 200 from that side. Up to 2,000 other items formed the training side. Each split separated scaffolds \cite{yang}. Repeated splits can overlap. The fixed secondary threshold was eight with sensitivities at seven and nine. Of 240 full pools, the uncapped top 20 missed the quota in 14, 98 and 227 respectively. At eight, 28 of the 98 had insufficient raw hits, 18 were blocked by the cap, and 52 could in principle be repaired with labels.
+
+\subsection{Testing scarcity under two caps}
+After seeing the PCBA case mix, we separately examined all 240 kinase pools at each threshold. For a second partition we applied Butina clustering \cite{butina} at Tanimoto similarity 0.55 to radius-two, 1,024-bit Morgan fingerprints \cite{rogers} in held-out order. We computed exact single-partition rejection probabilities by multinomial enumeration. For two caps we simulated 500 tag schedules per pool, using Corollary~\ref{co:two}. We checked the complete-list hit optimum against a binary integer program on all 720 instances. A small exhaustive test checked the rejection predicate at both thresholds on all 1,024 subgraphs of a ten-edge bipartite multigraph.
+
+\begin{table}[t]
+\centering\caption{Exploratory stress test at threshold eight. Rows classify the full pool in order. Rejection rates are percentages.}\label{tab:stress}
+\small
+\begin{tabular}{@{}lrrr@{}}\toprule
+First obstacle & Pools & Scaffold only & Both caps\\\midrule
+Cannot fill 20 & 1 & --- & ---\\
+Fewer than 15 positives & 28 & 45.07 & 48.92\\
+Scaffold limit & 23 & 13.35 & 21.44\\
+Additional cluster limit & 27 & 0.63 & 1.54\\
+Feasible under both & 161 & 0.07 & 0.10\\\bottomrule
+\end{tabular}
+\end{table}
+The scaffold-only test detected 13.35\% of the 23 scaffold-limited cases on average. They included 15 targets and had 8--14 capped hits. For 27 more pools, a second cap prevented success. A rejection on these pools is a false stop for the one-cap question and a correct rejection for the two-cap question. The two-cap rule detected only 1.54\% of them (Table~\ref{tab:stress}). A rigorous false-stop guarantee does not ensure useful power when only a few groups separate feasible and infeasible lists.
+
+\subsection{Acquisition and calibration controls}
+A 48-tree random forest \cite{breiman} with minimum leaf size two used the same fingerprints and a training label threshold of eight. We held out a random fifth of training scaffolds for a logistic calibration map with unit inverse regularization \cite{platt,cal}. All 240 splits supported calibration. For the acquisition comparison we held raw scores fixed across thresholds. Score-first took the first 60 items. Round robin visited scaffolds in order of their first appearance, taking the next item from each. Cap-first scanned in score order admitting at most two per scaffold, then filled any unused budget from skipped items. Uniform sampling used 60 items without replacement. Each subset was restored to score order and scanned under the cap for a final list of 20.
+
+\begin{table}[t]
+\centering\caption{Acquisition at threshold eight. Each row partitions 240 splits. Rank means enough selectable hits existed but the capped ranking missed the quota.}\label{tab:acq}
+\small
+\begin{tabular}{@{}lrrrrr@{}}\toprule
+Pool & Size & Raw & Cap & Rank & Success\\\midrule
+Uniform & 6 & 134 & 33 & 25 & 42\\
+Score-first & 22 & 39 & 30 & 55 & 94\\
+Round robin & 1 & 95 & 0 & 49 & 95\\
+Cap-first & 1 & 65 & 2 & 68 & 104\\
+All 200 & 1 & 28 & 23 & 84 & 104\\\bottomrule
+\end{tabular}
+\end{table}
+Cap-first preserves the full pool's greedy top 20 by construction. Its reduction in failure versus score-first was 4.17 percentage points (paired target bootstrap 1.67--7.09). Conditional on sufficient size, failure was 56.49\% versus 56.88\%, a difference of $-0.40$ points ($-2.38$ to $1.56$). These conditional populations differ. At threshold seven the two policies succeeded 213 and 195 times, at nine both succeeded only five times. Table~\ref{tab:acq} gives little reason to attribute the improvement to stronger activity enrichment.
+
+Calibration worsened mean Brier score from 0.0897 to 0.0964 (paired increase 0.0067, interval 0.0047--0.0091), log loss from 0.3002 to 0.3236 and ten-bin expected calibration error from 0.0669 to 0.0831. Among complete score-selected lists with $\sum_i p_i\ge15$, raw and calibrated policies met the measured quota in 71/74 and 73/74 cases. The more conservative criterion
+$\sum_i p_i\ge14+\sqrt{10\log 10}$ follows from Hoeffding's inequality \cite{hoeff} for 20 independent labels with correct conditional means and a 10\% failure tolerance. It flagged 26 and six lists respectively, all successful. The assumptions are unverified. None of these scores enters Theorem~\ref{th:witness}.
+
+\section{What a complete census permits}
+\subsection{Turnover and prior results}
+Let $B$ be a baseline of $k$ items, $E$ the eligible set, and $r$ the rank of the size-$k$ truncation of the partition matroid. Thus $r(X)$ is the capped count in $X$, clipped at $k$. For feasible quotas put $D=r(B\cap E)+r(B\cup E)$. The minimum replacements are
+\begin{equation}\label{eq:old}
+ d^*(q)=\max\{k-r(B),k+q-D\}.
+\end{equation}
+This expression is a consequence of known theory. For a basis retaining $x$ baseline items and $h$ hits, $x\le r(B)$ and $x+h\le D$ by counting intersection and union. Greedy order by intersection, then baseline only, eligible only, then neither attains $x=r(B)$ and $x+h=D$. Interchanging the two middle classes attains $h=r(E)$ on the same line.
+
+Specifically, in Gorski, Klamroth and Sudhoff \cite{gorski} take primary cost $1_{i\notin B}$ and binary cost $1_{i\notin E}$. With their preprint numbering, Theorem 4.2 gives a minimum-cost swap to the next hit count and Corollary 4.3 fills intermediate counts. Theorems 4.6 and 4.7 give nondecreasing increments and the positive tail. From the first greedy endpoint, a one-hit swap costs at most one replacement and the lower bound forces at least one. This proves (\ref{eq:old}), including the flat region. For Lendl, Peis and Timmermans \cite{lendl}, take the first matroid as above, the second with sole basis $E$ (all other elements loops), and costs $1_{i\notin B}$ and zero. Intersection cardinality is exactly $h$. Their Theorem 1 covers the lower quota, and Theorem 3 solves fixed cardinality. This subsumes the optimization problem. The greedy endpoint calculation gives the explicit value. We claim neither a new matroid theorem nor priority for the formula.
+
+\subsection{Implementation checks and scale}
+A specialized partition implementation builds the first greedy basis and exchanges retained negatives for outside hits. If the incoming group is full it removes a negative there. Otherwise any retained negative suffices. Initially outside negatives can be present only after all possible hits are selected subject to retained items. A full group blocking an outside hit has either a removable baseline negative or its entire capacity in positives. Each paid swap preserves $x+h=D$. We compared witnesses with exhaustive enumeration on 2,188 small quota queries.
+
+Three archived TNK1 model pools of 54,755, 62,718 and 59,509 items supplied a computational scale check only. Flags denote in-domain predictions with positive modeled selectivity. They do not establish inhibition. With $k=1,500$, caps 2, 10, 50 and 1,500, we queried the baseline hit count, the maximum and one above it. All 36 results agreed with grouped integer optimization, including 15 infeasible queries. On an Intel Core i7-13650HX, median times were 12.8 ms for the exchange curve and 31.1 ms for a four-rank curve, versus 130.5 ms per grouped HiGHS query \cite{highs}. We alternated the curve computations for five repetitions after warmup and timed each integer query once. These timings under concurrent load compare implementations with different outputs. The rank calculation was slower than exchange.
+
+We also maximized additive scores at maximum hits and minimum turnover. Keep the baseline and the greedy cap-feasible top $k$ of each outside eligibility class. An item skipped because its group filled has enough better same-group replacements. If $k$ earlier representatives were retained, the other $k-1$ chosen items cannot block all $k$ slots. In either case an exchange preserves both counts. Fixing the number of retained hits then fixes the four class totals. Unit item arcs between classes and capped groups yield a minimum-cost flow. For all 12 cells the feasible overlap interval was a singleton. Scores rounded to five decimal places agreed with unpruned binary optimization. Median compression plus flow time was 0.425 s versus 17.18 s. This checks individual cells, not a full large frontier.
+
+On the first split of each new target we also verified four extensions. Exact scaffold limits were one, or two for groups of at least three items, with one compulsory member in each of the first three lexicographic scaffolds. Nested variants added a generic framework cap of three. A tree dynamic program merged child tables by adding list size, replacements and grade, retaining the highest score per state and filtering node bounds. We maximized score with variable limits, score with nested limits, total grade under nested limits (one point at each of thresholds seven and eight), and score with crossing caps of two. All 192 optima matched separate integer programs. These checks establish implementation agreement, without evidence of biological utility.
+
+\section{Discussion}
+The most defensible use is to abandon severely depleted fixed panels when inspecting a label is costly. At 10--14 selectable positives, savings averaged only 1.68\% before overhead. If a missed opportunity is expensive or high power is needed near the threshold, complete measurement may be preferable. Eligibility based on model predictions would answer a different question.
+
+A prospective test should register the panel source, randomization, grouping, decision costs and cutoffs before outcomes are available. It should continue measurements under masking after simulated stops to recover the true denominator, record costs by batch and include cases where diversity alone limits feasibility. The present comparison cannot establish prospective utility, general superiority over other sequential tests, or discovery of an inhibitor.
+
+\section*{Reproducibility}
+The supplement contains the local plan and digest, integer boundary computation, aggregate results, replay scripts, and a single-partition decision tool. The public archive can be retrieved by checksum. Reproducing the secondary fits and large timing experiments requires the frozen local input tables. No molecule-level predictions or raw private tables are distributed.

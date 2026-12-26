@@ -26,6 +26,8 @@ run_tnk1.sh text eol=lf
 *.cfg     text
 *.ini     text
 *.md      text
+# The analysis lock checks the protocol's original bytes on every platform.
+quota_study/PROTOCOL.md text eol=lf
 *.txt     text
 *.json    text
 *.csv     text

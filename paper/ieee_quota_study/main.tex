@@ -1,0 +1,87 @@
+\documentclass[journal]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,booktabs,graphicx,cite,url}
+\newtheorem{theorem}{Theorem}
+\newtheorem{corollary}{Corollary}
+\setlength{\emergencystretch}{1.5em}
+\newcommand{\hit}{\mathrm{H}}
+\begin{document}
+\title{When Can a Molecular Screen Stop Early?\\Exact Quota Tests Under Diversity Caps}
+\author{Anonymous Authors}
+\markboth{IEEE-Style Research Manuscript, Draft for Review}{Early Stopping Under Diversity Caps}
+\maketitle
+\begin{abstract}
+A screen may need 15 positives in a list of 20 compounds with at most two per scaffold. When can we stop measuring a fixed panel because this goal is unlikely to be attainable? We randomize whole groups to inspection windows and compute exact lower boundaries by enumerating the ways a feasible list can distribute its positives. The rule needs no total group count. The worst probability of prematurely rejecting a feasible panel is 4.33\% across all planned looks. A witness argument extends the guarantee to crossing partitions. On 640 retrospective panels from 128 assays, the rule detected 79.97\% of infeasible panels and saved 38.89\% of label inspections. Early acceptance alone saved 12.37\%. The aggregate result owes much to extreme scarcity. Detection fell to 4.27\% at 10--14 capped positives. In a separate kinase analysis, detection averaged 13.35\% when a scaffold cap alone blocked the quota. We characterize the trade-off between early rejection and later power and give a limit on what count-based rules can detect near feasibility.
+\end{abstract}
+\begin{IEEEkeywords}
+Sequential testing, finite populations, group sampling, molecular screening, diversity constraints.
+\end{IEEEkeywords}
+
+\section{Introduction}
+A team measuring a fixed collection of compounds may face a decision before it has seen every label. Is a diverse list with enough positives still possible? A high score for a few molecules cannot answer that question. Conversely, seeing few positives in an adaptively chosen batch need not justify abandoning the panel. We study the cost of making this decision with randomized batches.
+
+The distinction between raw and selectable hits matters. With a limit of two per scaffold, 15 positives in five scaffolds can supply at most ten places. Yet if the panel contains only five positives altogether, relaxing the cap cannot rescue the screen. We separate these explanations and examine a second partition that can further limit selection.
+
+Molecular frameworks define a useful grouping convention \cite{murcko}. Diversity selection \cite{dise}, constrained ranking \cite{celis,chakra,wei} and weighted basis optimization \cite{edmonds,gabow,gorski,lendl} address related decisions once item attributes are known. We instead ask how many attributes must be revealed. Group sequential error spending \cite{lan}, exact binary designs \cite{bing} and finite-population confidence sequences \cite{ws} motivate this question. Here the random variables are inspection times of fixed groups. A group may contribute two hits at once, and the number of zero-contribution groups can be unknown.
+
+Our contribution is a finite calculation based on a feasible list that would have to exist under the null. We give the calculation, extend it to overlapping restrictions, and identify all maximal deterministic lower cutoffs for one practical design. We then quantify where the resulting test saves measurements and where it misses almost every infeasible panel. The primary evidence is a replay of measured binary labels, independent of any activity predictor.
+
+\section{Decision and sampling design}
+\subsection{A fixed panel}
+Each item has a fixed binary outcome. Group $g$ has $n_g$ items and $a_g$ positives. Under a cap of two write
+\begin{equation}
+ N=\sum_g\min(2,n_g),\quad H=\sum_g\min(2,a_g).
+\end{equation}
+A list of size $k$ with at least $q\le k$ positives exists exactly when $N\ge k$ and $H\ge q$. Necessity follows by counting. For sufficiency choose $q$ capped positives, then fill from residual slots. We test the null that such a list exists. A false stop means declaring scarcity early on a feasible panel. An early feasibility decision requires a witnessed list.
+
+Freeze memberships and outcomes conceptually before sampling. Assign each group independently a uniform integer tag from 1 to 20. Inspect all members with tags at most $2,5,10,15$, then 20. These are fractions of the tag range, not guaranteed fractions of items. A large group may make a batch expensive. Use cumulative observed totals $N_t,H_t$ at tag $t$. Accept once $N_t\ge20$ and $H_t\ge15$. At an early look reject if $H_t\le c_t$. At the census decide exactly. The two early decisions are disjoint. The rule requires a way to find and finish every due group. It does not support an open stream of newly generated molecules or selective skipping of missing labels.
+
+\subsection{A finite null and a crossing extension}
+\begin{theorem}\label{th:witness}
+Suppose any feasible list contains $q$ positives in groups contributing at most two apiece. Let $T_t$ be a statistic on inspected items that dominates the number of revealed members of any such fixed set of $q$ positives. For deterministic lower cutoffs, the probability of any false stop is bounded by
+\begin{equation}\label{eq:worst}
+ \max_{0\le j\le\lfloor q/2\rfloor}
+ \Pr\{\exists t:A_t+2B_t\le c_t\},
+\end{equation}
+where $A_t,B_t$ count arrivals from $q-2j$ singleton and $j$ double groups respectively. This bound is sharp uniformly over unrestricted panels for $T_t=H_t$ and $c_t<q$.
+\end{theorem}
+\begin{IEEEproof}
+Fix a feasible list without reference to the random tags and mark $q$ of its positives. Exactly $j$ groups carry two marks. Under the same tags the revealed marks have count $A_t+2B_t$ at every look. Crossing by the dominating statistic implies a crossing by these marks. Ignoring any earlier acceptance only increases the bound. Conversely, take the maximizing composition, provide precisely the marked positives and add singleton negatives to permit completion. The observed capped total then counts marks exactly. Reaching $q$ prevents all future lower crossings.
+\end{IEEEproof}
+
+\begin{corollary}\label{co:two}
+With simultaneous scaffold and cluster caps of two, tag scaffolds only. At each look use the largest number of observed positives obeying both caps, without requiring completion to $k$. Equation~\eqref{eq:worst} remains valid. For this statistic the uniform bound is also sharp if distinct clusters can be assigned to all items.
+\end{corollary}
+\begin{IEEEproof}
+The observed part of a fixed witness obeys both upper bounds. Its size lower bounds the maximum. Giving each item a private cluster recovers the sharp example. For computation connect source to scaffolds and clusters to sink with their respective capacities. Each allowed compound is a unit arc from its scaffold to its cluster. Integral flows and selections correspond by reading used arcs. Maximum flow on positive arcs yields the rejection statistic. To check feasibility, send exactly $k$ units on all observed arcs with cost $-1$ per positive and zero otherwise. An infeasible flow means the observed set cannot yet fill the list. Otherwise the negative optimum cost is the maximum number of positives in a complete list. Integral capacities and supplies ensure an integral optimum \cite{flow}.
+\end{IEEEproof}
+Completion matters. With unit caps take one positive edge $(a,x)$ and negative edges $(a,y),(b,x)$. One positive is selectable in isolation, but the only size-two matching excludes it. A test using a size-$k$ requirement for partial rejection could falsely stop before enough negatives have arrived. The same witness reasoning permits additional restrictions whenever partial witnesses remain admissible for the rejection statistic. Mandatory lower bounds should be relaxed at that step.
+
+\subsection{Computing the exact path probability}
+Let $s=q-2j$. For each composition keep integer weights $W(a,b)$ for partial assignments that have survived all earlier looks. Initially only $W(0,0)=1$. If the tag window grows by $\delta$ positions, add to state $(a+x,b+y)$ the mass
+\begin{equation}
+ W(a,b){s-a\choose x}{j-b\choose y}\delta^{x+y}
+\end{equation}
+for every possible pair of new arrival counts. Call the result $V$. The cumulative risk for candidate $c$ at $t$ is
+\begin{equation}
+ 1-\frac{\sum_{a+2b>c} V(a,b)(20-t)^{s+j-a-b}}{20^{s+j}}.
+\end{equation}
+Each unrevealed group may occupy any later tag, which explains the exponent. Keep the surviving entries of $V$ as the next $W$. The straightforward implementation uses $O(Lq^5)$ arithmetic operations for $L$ looks with tail sums by hit count and $O(q^3)$ simultaneous states. Integer bit lengths increase with $q$. This computation concerns the quota, independent of library size.
+
+At look $\ell$ choose the largest cutoff in $\{-1,\ldots,14\}$ keeping the maximum cumulative risk within $0.05\ell/4$. A cutoff of $-1$ disables rejection. Table~\ref{tab:cuts} gives the design. Direct multinomial enumeration independently reproduced all 32 composition-by-look risks. Complete enumeration on smaller four-tag designs verified 45 additional risks.
+
+\begin{table}[t]
+\centering\caption{Cumulative false-stop risks in percent. The last column increases only the current cutoff by one.}\label{tab:cuts}
+\begin{tabular}{rrrrr}\toprule
+Tag fraction & Budget & Cutoff & Worst risk & Next cutoff risk\\\midrule
+0.10 & 1.25 & $-1$ & 0 & 43.047\\
+0.25 & 2.50 & $-1$ & 0 & 10.011\\
+0.50 & 3.75 & 2 & 3.516 & 6.250\\
+0.75 & 5.00 & 5 & 4.327 & 5.396\\\bottomrule
+\end{tabular}
+\end{table}
+\input{tradeoff}
+\input{study}
+\input{secondary}
+\input{references}
+\end{document}
