@@ -118,11 +118,10 @@ class ZooCritic:
         self.sigma_ale_: dict[str, float] = {}
         self.n_rows_: dict[str, int] = {}
         self.targets_: list[str] = []
-        self._latent_rep = "ecfp4_count"
 
     # ------------------------------------------------------------------------ fitting
 
-    def fit(self, df, targets, tnk1=None, latent_rep="ecfp4_count"):
+    def fit(self, df, targets, tnk1=None, latent_rep=None):
         """Fit one model per target from the frozen long table.
 
         `df` is the pan-kinome table (`Ctx.df`, already leakage-filtered by the caller --
@@ -130,8 +129,10 @@ class ZooCritic:
         in play; pass `C.kinome_train_df()` or a fold's training rows).
         """
         from .features import featurize
-        self._latent_rep = latent_rep
+        if latent_rep is not None and latent_rep != self.rep:
+            raise ValueError("Applicability representation must match the fitted critic")
         self.targets_ = list(targets)
+        self.target = tnk1 or self.targets_[0]
         d = df[df.censored == 0] if "censored" in df.columns else df
         for u in self.targets_:
             rows = d[d.uniprot_id == u]
@@ -214,6 +215,8 @@ class ZooCritic:
             m = self.models_.get(u)
             if m is None:
                 continue
+            if (m.name, m.rep) != (self.model_name, self.rep):
+                raise ValueError(f"Model or representation mismatch for {u}")
             if not ok.any():
                 continue
             out = m.predict(X[ok], return_std=True)
@@ -230,20 +233,14 @@ class ZooCritic:
         lv_m = np.stack([lv, lv])
         return mu_m, lv_m
 
-    def latent(self, smiles):
-        """The representation itself is the latent space for the applicability domain.
+    @property
+    def ad_members(self):
+        return [self.models_[self.target]]
 
-        The deep ensemble returns `z_mol(300) + desc(200)` from member 0. There is no
-        learned latent here, so the AD is computed in the model's own input space -- which
-        is arguably the more defensible choice: the applicability domain of a Morgan-count
-        random forest IS the region of Morgan-count space its training set covers, and the
-        d_lat explosion that `tnk1/uq/applicability.py` had to floor (distances up to
-        240,831 against a threshold of 1.007) was a pathology of standardising a
-        300-dimensional learned latent fitted on ~300 molecules.
-        """
-        from .features import featurize
-        X, _ = featurize(self._latent_rep, list(smiles))
-        return X.astype(np.float64)
+    def latent(self, smiles):
+        """Use the primary model's fitted preprocessing, including descriptor scaling."""
+        from .features import target_latent
+        return target_latent(self.ad_members, smiles)
 
     # -------------------------------------------------------------------- bookkeeping
 
@@ -287,12 +284,19 @@ class StackedCritic(ZooCritic):
         self.members_: dict[str, list] = {}
         self.weights_: dict[str, dict] = {}
 
-    def fit(self, df, targets, tnk1=None, latent_rep="ecfp4_count"):
+    @property
+    def ad_members(self):
+        return [member for _, _, member in self.members_[self.target]]
+
+    def fit(self, df, targets, tnk1=None, latent_rep=None):
         from .selection import group_folds
         from ..ensembles.stacking import fit_stacker
         from .features import featurize
-        self._latent_rep = latent_rep
+        if latent_rep is not None and any((self.rep or REGISTRY[n].rep) != latent_rep
+                                         for n in self.model_names):
+            raise ValueError("Applicability representation must match the fitted stack")
         self.targets_ = list(targets)
+        self.target = tnk1 or self.targets_[0]
         d = df[df.censored == 0] if "censored" in df.columns else df
         for u in self.targets_:
             rows = d[d.uniprot_id == u]
@@ -362,6 +366,8 @@ class StackedCritic(ZooCritic):
             cols, w = [], []
             weights = self.weights_[u]
             for name, rep, m in self.members_[u]:
+                if (m.name, m.rep) != (name, rep):
+                    raise ValueError(f"Stack member or representation mismatch for {u}")
                 if rep not in cache:
                     cache[rep] = featurize(rep, smiles)
                 X, ok = cache[rep]

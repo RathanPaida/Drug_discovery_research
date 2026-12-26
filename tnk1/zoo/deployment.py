@@ -12,8 +12,18 @@ class SelectedPredictor:
     joint_member_covariance = False
     def __init__(self, bundle, neural, target):
         self.bundle, self.neural, self.target = bundle, neural, target
+
+    @property
+    def ad_members(self):
+        names = self.bundle['names']
+        col = self.bundle['dsl'].col_
+        # A single winner uses only its own inputs. A combiner uses the full library.
+        return [self.bundle['members'][n] for n in (names if col is None else [names[col]])]
+
     def latent(self, smiles):
-        return self.neural.latent(smiles)
+        from .features import target_latent
+        return target_latent(self.ad_members, smiles)
+
     def predict_members(self, smiles, uniprots, assay_idx=0):
         mu, lv = self.neural.predict_members(smiles, uniprots, assay_idx)
         if self.target not in uniprots:
@@ -82,4 +92,6 @@ def load_scoring_stack(C, *, include_metadata=False):
     ad = pickle.loads((C.proc / "ad.pkl").read_bytes())
     if any(getattr(obj, "ensemble_sha", None) != predictor.manifest_sha for obj in (cal, ad)):
         raise ValueError("Ensemble calibration or applicability domain is stale. Rerun Stage 4 calibrate.")
+    from .scoring import validate_stack
+    validate_stack(C, predictor, cal, ad)
     return (predictor, cal, ad, {}) if include_metadata else (predictor, cal, ad)

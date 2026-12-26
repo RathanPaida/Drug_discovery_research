@@ -19,9 +19,8 @@ Usage:
   run_stage7_rl.py config   # write the REINVENT 4 staged-learning TOML
 then in tnk1-reinvent env:  reinvent runs/rl/rl.toml
 """
-import argparse, pickle, sys
+import argparse, sys
 from pathlib import Path
-import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -51,14 +50,7 @@ def main():
                          a.reinvent_python, str(client_path()), f"http://127.0.0.1:{a.port}")
         print("wrote", d / "rl.toml")
     elif a.cmd == "serve":
-        from tnk1.uq.ensemble import Ensemble
-        from tnk1.baselines.features import morgan_count
-        from tnk1.zoo.deployment import load_scoring_stack
-        ens, cal, ad = load_scoring_stack(C)
-        bundles = torch.load(C.proc / "admet_bundles.pt", weights_only=False, map_location=a.device)
-        ref = lambda smi, e: (e.latent(smi), morgan_count(smi))
-        desc = None if all('desc_scaler' in b for b in bundles.values()) else C.desc_scaler()
-        serve(Scorer(cfg, ens, cal, ad, ref, bundles, desc, a.device), port=a.port)
+        serve(Scorer.from_context(C), port=a.port)
 
 
 if __name__ == "__main__":

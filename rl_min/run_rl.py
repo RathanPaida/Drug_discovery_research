@@ -101,12 +101,7 @@ def build_pipeline_scorer(config, version, device, calibrate_n=None, cache="step
         )
 
     scorer = Scorer.from_context(C)
-    critic_id = backend
-    if backend == "zoo":
-        critic_id = f"zoo:{C.cfg['critic'].get('zoo_model', 'rf')}"
-    elif backend == "zoo_stack":
-        critic_id = "zoo_stack:" + "+".join(C.cfg["critic"].get("zoo_models", []))
-    scorer.critic_id = critic_id
+    scorer.critic_id = scorer.training_metadata.get("scoring", {}).get("critic_id", backend)
     scorer.critic_calibrated = scorer.cal is not None
     n_cal = calibrate_n if calibrate_n is not None else int(C.cfg["rl"].get("calibrate_n", 10000))
     return PipelineScorer(scorer, cache=cache), scorer, C, n_cal
@@ -258,6 +253,7 @@ def main(argv=None) -> int:
             a.config, a.version, a.device, a.calibrate_n, cache)
         meta.update(components=list(raw.components), weights=dict(raw._weights()),
                     critic=raw.critic_id, critic_calibrated=raw.critic_calibrated,
+                    critic_scoring=raw.training_metadata.get("scoring"),
                     scoring_identity=scoring_identity(C))
         baseline_scorer = scorer.static()
         rl = raw.cfg["rl"]

@@ -79,6 +79,20 @@ def featurize(name: str, smiles) -> tuple[np.ndarray, np.ndarray]:
     return REGISTRY[name].fn(list(smiles))
 
 
+def target_latent(members, smiles):
+    """Concatenate each distinct target input once, in fitted member order.
+
+    Members with the same representation fit the same preprocessing on the
+    same target rows. Repeating it would overweight that space in the AD.
+    """
+    smiles = list(smiles)
+    blocks = {}
+    for member in members:
+        if member.rep not in blocks:
+            blocks[member.rep] = member.transform(featurize_or_raise(member.rep, smiles))
+    return np.column_stack(list(blocks.values()))
+
+
 def featurize_or_raise(name: str, smiles) -> np.ndarray:
     """`featurize` but refuses to return a matrix containing unparseable rows.
 

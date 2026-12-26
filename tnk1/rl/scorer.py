@@ -3,7 +3,7 @@ from the ensemble, selectivity, AD, ADMET and med-chem filters. Used by the REST
 from __future__ import annotations
 import numpy as np
 from . import reward as R
-from ..uq.decomposition import decompose
+from ..zoo.scoring import applicability_inputs, predict_panel
 from ..selectivity.selectivity import selectivity_stats
 
 
@@ -21,7 +21,6 @@ class Scorer:
     def from_context(cls, ctx):
         """Load the same frozen predictors and feature transforms for RL and evaluation."""
         import torch
-        from ..baselines.features import morgan_count
         from ..zoo.deployment import load_scoring_stack
         predictor, cal, ad, meta = load_scoring_stack(ctx, include_metadata=True)
         bundles = torch.load(ctx.proc / "admet_bundles.pt", weights_only=False, map_location=ctx.device)
@@ -29,8 +28,7 @@ class Scorer:
         if missing:
             raise ValueError(f"Missing required ADMET models: {missing}")
         desc = None if all(b.get("desc_scaler") is not None for b in bundles.values()) else ctx.desc_scaler()
-        scorer = cls(ctx.cfg, predictor, cal, ad, lambda s, e: (e.latent(s), morgan_count(s)),
-                     bundles, desc, ctx.device)
+        scorer = cls(ctx.cfg, predictor, cal, ad, applicability_inputs, bundles, desc, ctx.device)
         scorer.training_metadata = meta
         return scorer
 
@@ -112,13 +110,7 @@ class Scorer:
             return {"beta": beta, **out}
         vi = np.where(valid)[0]; vs = [smiles[i] for i in vi]
         panel = [self.tnk1] + self.off
-        mu_m, lv_m = self.ens.predict_members(vs, panel)
-        if (mu_m.ndim != 3 or mu_m.shape[0] == 0 or mu_m.shape[1:] != (len(vs), len(panel))
-                or lv_m.shape != mu_m.shape):
-            raise ValueError("Target panel prediction shape mismatch")
-        if not np.isfinite(mu_m).all() or not np.isfinite(lv_m).all():
-            raise ValueError('Nonfinite target/off-target predictions; refusing to score missing panel evidence')
-        d = decompose(mu_m[..., 0], lv_m[..., 0])
+        mu_m, d = predict_panel(self.ens, vs, panel)
         sel = selectivity_stats(mu_m[..., 0], mu_m[..., 1:],
                                joint_members=getattr(self.ens, 'joint_member_covariance', True))
         Z, FP = self.ad_ref_fn(vs, self.ens)

@@ -19,7 +19,7 @@ be trained and evaluated before new scientific claims or generation campaigns.
 | Selection reporting | `nested_report` estimates the procedure's development-set performance. Internal `cv_risk` is labelled selection risk. Evaluation and export share the configured model list, metric, tuning policy and seed unless explicitly overridden for an evaluation ablation. | Stage 4b, `scripts/compare_sweeps.py` |
 | Deployment | Classical critics load an offline-fitted bundle containing predictor, matching calibrator, applicability model and provenance. Scoring no longer fits a replacement critic on demand. Missing or stale bundles fail closed. | `tnk1/zoo/production.py`, `tnk1/zoo/deployment.py` |
 | Calibration | Reserve approximately 25% of development scaffolds before target selection. Exclude calibration and test scaffolds from every panel fit. Calibrate the actual deployed total uncertainty scale on the reserved rows. | `production.fit_bundle` |
-| Applicability | Fit in the deployed critic's representation; reject mismatched dimensions explicitly. Classical critics use 2,048-dimensional Morgan-count features. | `production.py`, `tnk1/uq/applicability.py` |
+| Applicability | The primary target's fitted transforms define the latent space. The second distance uses 2,048-dimensional Morgan counts. | `tnk1/zoo/scoring.py`, `tnk1/uq/applicability.py` |
 | Selectivity | Classical/synthetic members no longer imply learned covariance between targets. The penalty uses marginal target/off-target uncertainty; absent panel predictions stop scoring. | `tnk1/selectivity/selectivity.py`, `tnk1/rl/scorer.py` |
 | Acceptance | Keep reward recentering separate from the absolute +1.5 predicted margin. Stage 8 records qualification counts; campaign shortlists and final screening enforce the threshold. No qualifying candidates means an empty qualified shortlist. | `run_stage8_cycle.py`, `run_campaign.py`, `configs/final_screen.yaml` |
 | ADMET | Local endpoint data use scaffold groups rather than random rows. Each endpoint owns preprocessing fitted on its training partition, records split SMILES, and saves held-out regression or classification metrics. | `tnk1/admet/admet.py`, Stage 5 |
@@ -31,6 +31,21 @@ The default prespecified selection library is `rf_fp`, `extratrees`, and
 `gp_tanimoto`, with RMSE selection. The larger model zoo remains a separate
 benchmark. The exported selected predictor uses a classical off-target companion;
 it does not require a neural ensemble or neural applicability artifact.
+
+### Scoring bundle compatibility
+
+Schema 3 binds the predictor, fitted applicability domain and calibrator to one
+export. A single winner uses its own scaled features. Stacks concatenate distinct
+input representations in member order, once per representation. For example,
+`rf_fp` has 2,048 inputs and `rf` adds 200 transformed descriptors. The optional
+`critic.zoo_rep` overrides the representation for the zoo model or stack. For
+`selected` it affects only the companion panel.
+
+Re-export older classical bundles with `scripts/export_selected_predictor.py`
+using the same config, version and backend as RL. Rerun RL before preparing a
+pool with the replacement bundle. RL and Stage 8 check panel predictions,
+calibrated intervals and both applicability distances before sampling. The
+neural path checks its Stage 4 manifest and runs the same scoring checks.
 
 ## Interpretation limits
 

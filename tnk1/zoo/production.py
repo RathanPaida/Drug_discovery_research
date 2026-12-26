@@ -6,14 +6,14 @@ Coverage is empirical under scaffold shift; no exchangeability guarantee is clai
 import hashlib
 import json
 import pickle
+from uuid import uuid4
 import numpy as np
 from ..data.splits import scaffold_holdout
-from ..baselines.features import morgan_count
 from ..uq.applicability import ApplicabilityDomain
 from ..uq.calibration import Calibrator, conformal_quantile
-from ..uq.decomposition import decompose
+from .scoring import applicability_inputs, predict_panel, validate_stack
 
-SCHEMA = 2
+SCHEMA = 3
 
 
 def identity(C, backend):
@@ -25,7 +25,7 @@ def identity(C, backend):
         except PackageNotFoundError:
             versions[package] = 'unavailable'
     critic = dict(C.cfg.get('critic', {})); critic['backend'] = backend
-    return {'schema': SCHEMA, 'backend': backend, 'dataset_sha256': C.sha,
+    return {'schema': SCHEMA, 'backend': backend, 'version': C.version, 'dataset_sha256': C.sha,
             'splits_sha256': hashlib.sha256(json.dumps(C.splits, sort_keys=True).encode()).hexdigest(),
             'critic': critic, 'target': C.tnk1, 'panel': list(C.cfg['offtarget_panel']),
             'alpha': C.cfg['uq']['alpha'],
@@ -44,6 +44,27 @@ def source_hash():
         for p in sorted((root / folder).glob('*.py')):
             h.update(p.relative_to(root).as_posix().encode()); h.update(p.read_bytes())
     return h.hexdigest()
+
+
+def scoring_contract(predictor, cal, ad):
+    """Describe the actual target inputs, separately from the off-target panel."""
+    from .deployment import SelectedPredictor
+    from .critic import StackedCritic
+    if isinstance(predictor, SelectedPredictor):
+        critic = 'selected:' + predictor.bundle['dsl'].chosen_
+        panel = predictor.neural
+    elif isinstance(predictor, StackedCritic):
+        critic = 'zoo_stack:' + '+'.join(predictor.model_names)
+        panel = predictor
+    else:
+        critic = 'zoo:' + predictor.model_name
+        panel = predictor
+    return {'critic_id': critic, 'target': predictor.target,
+            'target_inputs': [[m.name, m.rep] for m in predictor.ad_members],
+            'panel_inputs': [[m.name, m.rep] for m in panel.ad_members],
+            'latent_dim': ad.Z.shape[1], 'fp_dim': ad.FP.shape[1],
+            'fingerprint': 'ecfp4_count', 'reference_rows': len(ad.Z),
+            'scale': 'decompose.sigma_tot', 'tau': cal.tau, 'q': cal.q}
 
 
 def fit_bundle(C, backend):
@@ -66,9 +87,28 @@ def fit_bundle(C, backend):
         raise ValueError('Development and test structures/scaffolds overlap')
     blocked = set(cal_rows.scaffold) | test_scaffolds
     panel_train = C.kinome_train_df()
-    panel_train = panel_train[~panel_train.scaffold.isin(blocked)].reset_index(drop=True)
     panel = [C.tnk1] + list(C.cfg['offtarget_panel'])
-    common = {'min_rows': int(crit.get('min_rows', 30)), 'seed': seed}
+    # Use exactly the AD reference rows for the primary fit, even if the
+    # kinome table contains additional target rows outside the frozen split.
+    panel_train = panel_train[~panel_train.scaffold.isin(blocked)
+                              & ~panel_train.inchikey_block1.isin(cal_rows.inchikey_block1)
+                              & ((panel_train.uniprot_id != C.tnk1)
+                                 | panel_train.inchikey_block1.isin(train.inchikey_block1))]
+    # A run may explicitly quarantine one audited, unparseable panel row.
+    # The critic config is part of the bundle identity. Never edit the frozen table.
+    quarantine = crit.get('invalid_panel_row')
+    if quarantine is not None:
+        from rdkit import Chem
+        uid, smiles = quarantine['uniprot_id'], quarantine['smiles']
+        mask = (panel_train.uniprot_id.eq(uid) & panel_train.smiles.eq(smiles)
+                & panel_train.censored.eq(0))
+        if (uid not in panel[1:] or uid == C.tnk1 or mask.sum() != 1
+                or Chem.MolFromSmiles(smiles) is not None):
+            raise ValueError('Expected one unparseable off-target row for quarantine')
+        panel_train = panel_train.loc[~mask]
+        print(f'Quarantined one invalid {uid} row from panel training', flush=True)
+    common = {'min_rows': int(crit.get('min_rows', 30)), 'seed': seed,
+              'rep': crit.get('zoo_rep')}
     if backend == 'zoo_stack':
         predictor = StackedCritic(models=tuple(crit.get('zoo_models', ('rf_fp', 'gp_tanimoto'))),
                                  stacker=crit.get('zoo_stacker', 'nnls'), **common).fit(panel_train, panel, tnk1=C.tnk1)
@@ -86,20 +126,20 @@ def fit_bundle(C, backend):
         predictor = SelectedPredictor({'names': library.names, 'members': library.members,
                                        'dsl': library.dsl, 'residual_sd': library.residual_sd},
                                       predictor, C.tnk1)
-    mu, lv = predictor.predict_members(list(cal_rows.smiles), panel)
-    if not np.isfinite(mu).all() or not np.isfinite(lv).all():
-        raise ValueError('A panel model is absent or nonfinite; cannot export a selectivity critic')
-    d = decompose(mu[..., 0], lv[..., 0])
+    _, d = predict_panel(predictor, list(cal_rows.smiles), panel)
     calibrator = Calibrator(alpha)
     # One untouched calibration set; no reuse for tuning or temperature fitting.
     calibrator.tau = 1.0
     calibrator.q = conformal_quantile(cal_rows.pact.values, d['mu'], d['sigma_tot'], alpha, strict=True)
     ad = ApplicabilityDomain(C.cfg['uq']['ad_k'], C.cfg['uq']['ad_percentile']).fit(
-        predictor.latent(list(train.smiles)), morgan_count(train.smiles))
-    # Exercise exactly the inference representation before saving the bundle.
-    ad.distances(predictor.latent(list(cal_rows.smiles)), morgan_count(cal_rows.smiles))
+        *applicability_inputs(list(train.smiles), predictor))
+    ad.distances(*applicability_inputs(list(cal_rows.smiles), predictor))
+    validate_stack(C, predictor, calibrator, ad)
+    # Separate fits can have identical dimensions, configuration and dataset.
+    predictor.bundle_id = calibrator.bundle_id = ad.bundle_id = uuid4().hex
     meta = identity(C, backend)
-    meta.update(train_keys=sorted(set(train.inchikey_block1)),
+    meta.update(bundle_id=predictor.bundle_id, scoring=scoring_contract(predictor, calibrator, ad),
+                train_keys=sorted(set(train.inchikey_block1)),
                 calibration_keys=sorted(set(cal_rows.inchikey_block1)),
                 calibration_scaffolds=sorted(set(cal_rows.scaffold)),
                 label_semantics='pooled pActivity; not assay-specific pIC50',
@@ -115,7 +155,9 @@ def save_bundle(C, backend):
     C.proc.mkdir(parents=True, exist_ok=True)
     path = C.proc / f'{backend}_bundle.pkl'
     temp = path.with_suffix('.tmp')
-    temp.write_bytes(pickle.dumps(bundle)); temp.replace(path)
+    with temp.open('wb') as f:
+        pickle.dump(bundle, f)
+    temp.replace(path)
     path.with_suffix('.json').write_text(json.dumps(bundle['metadata'], indent=2), encoding='utf-8')
     return path
 
@@ -125,9 +167,23 @@ def load_bundle(C, backend):
     if not path.exists():
         raise FileNotFoundError(f'{path} missing. Run scripts/export_selected_predictor.py '
                                 f'--version {C.version} --backend {backend} with the same config.')
-    bundle = pickle.loads(path.read_bytes())
+    try:
+        with path.open('rb') as f:
+            bundle = pickle.load(f)
+    except (pickle.UnpicklingError, EOFError) as exc:
+        raise ValueError(f'Invalid critic bundle {path}; re-export before scoring') from exc
+    if not isinstance(bundle, dict) or not isinstance(bundle.get('metadata'), dict):
+        raise ValueError('Invalid critic bundle metadata; re-export before scoring')
+    meta = bundle['metadata']
     expected = identity(C, backend)
-    mismatch = [k for k, v in expected.items() if bundle.get('metadata', {}).get(k) != v]
+    mismatch = [k for k, v in expected.items() if meta.get(k) != v]
+    for name in ('predictor', 'calibrator', 'ad'):
+        if not meta.get('bundle_id') or getattr(bundle.get(name), 'bundle_id', None) != meta['bundle_id']:
+            mismatch.append(name)
     if mismatch:
         raise ValueError(f'Critic bundle mismatch ({", ".join(mismatch)}); re-export before scoring')
+    predictor, cal, ad = bundle['predictor'], bundle['calibrator'], bundle['ad']
+    if meta.get('scoring') != scoring_contract(predictor, cal, ad) or predictor.target != C.tnk1:
+        raise ValueError('Critic bundle mismatch in representation or calibration; re-export before scoring')
+    validate_stack(C, predictor, cal, ad)
     return bundle

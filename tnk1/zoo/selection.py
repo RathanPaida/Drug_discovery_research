@@ -28,11 +28,17 @@ class MolecularMember:
     scaler: object = None
     dense: object = None
 
-    def predict(self, smiles):
-        X = featurize_or_raise(REGISTRY[self.name].rep, smiles)
+    @property
+    def rep(self):
+        return REGISTRY[self.name].rep
+
+    def transform(self, X):
         if self.scaler is not None:
             X = X.copy(); X[:, self.dense] = self.scaler.transform(X[:, self.dense])
-        p = self.model.predict(X)
+        return X
+
+    def predict(self, smiles):
+        p = self.model.predict(self.transform(featurize_or_raise(self.rep, smiles)))
         return np.asarray(p[0] if isinstance(p, tuple) else p, float)
 
 

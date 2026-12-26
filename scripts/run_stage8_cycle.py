@@ -287,6 +287,9 @@ def main():
         vocab_p = Path(a.vocab) if a.vocab else C.proc / "rl_min" / "vocab.txt"
         if want < 1 or a.sample_batch < 1:
             raise ValueError("Pool and sampling batch sizes must be positive")
+        # Validate the same stack used below before sampling or reading a replay pool.
+        scorer = Scorer.from_context(C)
+        tr = audit_training_rows(C, scorer.training_metadata)
         agent_meta = None
         if a.agent or (agent_p.exists() and vocab_p.exists()):
             if not agent_p.exists(): raise SystemExit(f"[stage8] --agent {agent_p} does not exist")
@@ -309,7 +312,6 @@ def main():
                   f"not a sample from the generator's current distribution.")
             pool = pool_from_reinvent(a.rl_csv).sample(frac=1.0, random_state=seed)
         require_pool_size(len(pool), want, a.allow_small_pool)
-        scorer = Scorer.from_context(C)
         pool_realised = len(pool)
         pool = pool.iloc[:want]
         # DURABLE FUNNEL RECORD, next to the candidates it describes.
@@ -331,6 +333,7 @@ def main():
              "agent_sha256": agent_meta["agent_sha256"] if agent_meta else None,
              "algo": agent_meta["algo"] if agent_meta else None,
              "critic": cfg.get("critic", {}).get("backend", "ensemble"),
+             "critic_scoring": scorer.training_metadata.get("scoring"),
              "rl_csv": a.rl_csv, "sample_seed": seed, "pool_want": want,
              "pool_realised": pool_realised,
              "allow_small_pool": bool(a.allow_small_pool),
@@ -390,7 +393,6 @@ def main():
             print("No candidate passed strict profile filters")
             return
         # Shared training data and possibly a shared model family. Agreement is diagnostic.
-        tr = audit_training_rows(C, scorer.training_metadata)
         gp = TanimotoGP(device=a.device).fit(morgan_count(tr.smiles), tr.pact.values)
         print(f"[stage8] GP agreement check: scoring {len(P):,} candidates with "
               f"the Tanimoto GP", flush=True)
