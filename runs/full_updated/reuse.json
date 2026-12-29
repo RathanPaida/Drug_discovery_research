@@ -1,0 +1,10 @@
+{
+  "source": "runs\\local_gpu_20k",
+  "hashes": {
+    "processed/admet_bundles.pt": "2e915f1805517f5476b819ad3c55bec55e11e834d0bc9b909d06f7a36ec51eca",
+    "processed/rl_min/prior.pt": "d289b7cc2d37656431c3699bd69037b036cf93ee2b39897309bba20ce5639589",
+    "processed/rl_min/vocab.txt": "5da26a7eb7a6436a995c79f1f63d92bb4c559fe3e80933cd99b274e4b4ddf6d4",
+    "processed/rl_min/prior_qc.json": "94df59707abcbe5fd0aa3b27292f112c2e5afc6f220366b7817d5f4ec949d854",
+    "results/stage5_admet_metrics.json": "0b56628fe6088747ba882f5398bdee98753082c7b736c85a280d8a92f866fe5e"
+  }
+}

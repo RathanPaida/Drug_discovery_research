@@ -36,7 +36,6 @@ data/features/kinome_chembl37.parquet
 **/data/features/kinome_chembl37.parquet
 *.sqlite3
 *.zip
-!docs/archive/legacy_interfaces_2026_12_13.zip
 *.tar.gz
 *.tsv
 *.tab
@@ -144,3 +143,23 @@ tmp_pandoc_src.tex
 # preparation.json and split JSONs are the records worth keeping.
 runs/**/processed/*.parquet
 runs/**/processed/*.npz
+
+# Keep run-level structures, checkpoints and private inputs off GitHub.
+/runs/**
+!/runs/**/
+!/runs/**/*.py
+!/runs/**/*.yaml
+!/runs/full_updated/reuse.json
+/data/raw/**
+!/data/raw/*.md
+!/data/raw/*.csv
+/data/features/*
+!/data/features/*.json
+!/data/features/*.md
+.env.*
+*.pem
+*.key
+*.aux
+*.fls
+*.fdb_latexmk
+*.synctex.gz

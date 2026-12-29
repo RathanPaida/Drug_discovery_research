@@ -1,0 +1,194 @@
+\section{Results}
+\subsection{The fixed forest was competitive with model selection}
+The nested procedure achieved an RMSE of 0.680 against 0.675 for the fixed forest (Table~\ref{tab:prediction}). The paired difference was $+0.005$ with a central 95\% scaffold bootstrap range of $-0.027$ to $+0.038$. The results give little evidence that selection reduced error. Pooled rank correlation for nested selection exceeded both within-endpoint correlations. Ranking was particularly weak on the 61 development \kd{} measurements.
+\begin{table}[!t]
+\caption{Scaffold evaluation and retrospective validation}
+\label{tab:prediction}
+\centering\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Predictor or stratum & $n$ & RMSE & MAE & Spearman $\rho$\\\midrule
+Fixed forest &127&0.675&0.499&0.669\\
+Five neighbors &127&0.784&0.572&0.587\\
+Nested selection &127&0.680&0.504&0.692\\
+\quad \ic{} &66&0.388&0.298&0.619\\
+\quad \kd{} &61&0.894&0.727&0.211\\\midrule
+Historical, deployed &45&0.446&0.342&0.570\\
+\quad In domain &26&0.385&0.270&0.562\\
+\quad Outside &19&0.517&0.441&0.647\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Across 20 forest seeds, pooled RMSE ranged from 0.672 to 0.683 (median 0.677). Reassigning scaffolds gave a wider observed range of 0.641--0.730 (median 0.696) in Fig.~\ref{fig:forest}. All 45 historical responses fell within nominal 90\% intervals, but the mean width was 2.571 log units. The historical set included only six \kd{} observations. These results do not establish reliable prospective coverage.
+
+\begin{figure}[!t]
+\centering\fig{forest}
+\caption{Variability of the fixed random forest. Each point is a five-fold evaluation on the same 127 observations. Vertical ticks mark medians. The rows vary one source of randomness at a time.}
+\label{fig:forest}
+\end{figure}
+
+\subsection{Reward improvement came with more repetition}
+At the original learning rate, training uniqueness was 49.17\% and 42.42\% for scales 120 and 40. The scaffold ratios were 21.70\% and 21.38\%. Despite evaluation rewards of 0.515 and 0.513, both policies were rejected. All five runs at the lower learning rate passed the checks (Table~\ref{tab:train}). Only one seed was run at the higher learning rate for each scale, so the learning-rate contrast remains exploratory.
+
+\begin{table}[!t]
+\caption{Accepted configuration, 1,000 updates per seed}
+\label{tab:train}
+\centering\footnotesize
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Seed & Valid (\%) & Unique (\%) & Scaffold ratio (\%) & Reward\\\midrule
+42&98.41&86.23&64.98&0.326\\
+101&98.73&72.80&42.53&0.368\\
+202&98.66&73.42&41.92&0.382\\
+303&98.70&74.78&43.52&0.364\\
+404&98.11&88.03&67.48&0.314\\
+\bottomrule
+\end{tabular}
+\par\smallskip
+\begin{minipage}{.96\linewidth}\scriptsize
+Training fractions average the final 50 batches. Reward is the separate evaluation mean over 2,000 draws with run-specific centering, before the common-scale comparison in Table~\ref{tab:matched}.
+\end{minipage}
+\end{table}
+
+\begin{figure*}[!t]
+\centering\fig{controls}
+\caption{Matched sampling with 2,048 draws per arm per seed. Lines link observations for the same seed. The agent increased profile yield but decreased the number of distinct structures. Reward per raw draw counts each standardized connectivity key once.}
+\label{fig:controls}
+\end{figure*}
+
+\begin{table}[!t]
+\caption{Equal-budget controls, totals over three seeds}
+\label{tab:matched}
+\centering\footnotesize
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Measure & Library & Prior & Agent\\\midrule
+Raw draws &6,144&6,144&6,144\\
+Distinct within runs &6,110&5,793&3,111\\
+After measured-key exclusion &3,660&5,549&2,971\\
+Profile passes &296&330&1,634\\
+\quad Also in domain &0&0&91\\
+\quad Also in domain and $\Delta>0$ &0&0&25\\
+Strict margin passes &0&0&0\\
+Mean reward per raw draw &0.0382&0.0362&0.1344\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+In the matched comparison, profile passes for the agent were 563, 557 and 514, versus 105, 117 and 108 for the prior. The agent yielded 4.95 times as many passes in aggregate. This gain coincided with a reduction in distinct structures per draw from 94.29\% for the prior to 50.63\% for the agent (Fig.~\ref{fig:controls}). Table~\ref{tab:matched} sums within-run counts. The 25 joint observations (7, 9 and 9) represented only 16 distinct connectivity keys on nine scaffold labels after pooling seeds. No matched arm produced a margin of 1.5. With three training seeds and an adaptively chosen configuration, we treat these comparisons as descriptive.
+
+\subsection{The large screen was limited before ranking}
+Of 200,000 strings, 185,132 survived standardization, 177,224 had distinct connectivity keys and 174,338 remained after excluding measured keys. Of these, 174,143 met the target activity prediction threshold of 6. None met the required margin of 1.5. The maximum margin was 0.710. Thus the activity threshold provided little discrimination and the margin criterion could not be satisfied by any reranking of this pool.
+
+The profile retained 54,765 entries and the GP check retained 54,755. Among the latter, 507 were in domain and 12,420 had a positive margin. Their intersection contained only 78 entries across 19 scaffold groups. Even without a scaffold cap, any list of 1,500 from this pool must contain at least 1,422 entries outside the intersection. The Pareto list contained 51 joint entries. Of its 1,449 entries outside the intersection, 1,422 were unavoidable and only 27 could be replaced by additional joint entries. This limit is conditional on the fixed pool, fitted models and chosen diagnostic.
+
+\begin{figure*}[!t]
+\centering\fig{ranking}
+\caption{Same-pool reranking. The left panel shows the two marginal percentages. The right panel counts their intersection. No AD and No sel. remove one reward component at ranking time. The dashed line is the maximum joint count without an effective cap.}
+\label{fig:ranking}
+\end{figure*}
+
+\begin{table}[!t]
+\caption{Five ranking rules for the same 1,500 places}
+\label{tab:ranking}
+\setlength{\tabcolsep}{3.5pt}
+\centering\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Rule & In domain & $\Delta>0$ & Joint & Scaffolds\\\midrule
+Pareto &116&896&51&342\\
+Reward &310&344&74&387\\
+Reward without AD &9&263&0&567\\
+Reward without selectivity &225&190&46&415\\
+Margin &5&1,500&5&788\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Ranking changed the overlap of support and preference}
+The expected joint count of a uniform list is $1{,}500\times78/54{,}755=2.14$ by linearity of expectation. The middle 95\% of 10,000 random list counts spanned 0--5. Pareto selection recovered 51 of 78 available joint entries (65.4\%), whereas reward ranking recovered 74 (94.9\%). Ranking on margin alone retrieved 1,500 positive margins but only five entries in domain. Removing the applicability reward reduced the joint count from 74 to zero (Fig.~\ref{fig:ranking}, Table~\ref{tab:ranking}). These comparisons reuse the same model-derived quantities for selection and evaluation. They measure agreement with the specified diagnostic. They cannot establish biological enrichment.
+
+The Pareto list's in-domain fraction of 7.73\% exceeded the scored pool's 0.81\% by a factor of 9.57. Yet 845 of 896 positive-margin entries on the list lay outside the domain. Reporting marginal gains alone would obscure this discrepancy.
+
+\subsection{Scaffold caps constrain attainable quotas}
+\begin{figure*}[!t]
+\centering\fig{bounds}
+\caption{Conditional trade-off for the 1,500-member Pareto list. Left, maximum number of entries having both support and positive predicted margin. Right, fewest replacements to attain that maximum under each scaffold cap. A larger cap permits greater concentration.}
+\label{fig:bounds}
+\end{figure*}
+
+\begin{table}[!t]
+\caption{Exact capacity and minimum replacements}
+\label{tab:capacity}
+\centering\footnotesize
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Cap & Ceiling & Cap alone & Quota 51 & At ceiling\\\midrule
+1&19&1,158&---&1,161\\
+2&28&1,049&---&1,053\\
+5&43&894&---&900\\
+10&54&754&755&758\\
+25&77&573&573&587\\
+50&78&431&431&446\\
+100&78&210&210&223\\
+150&78&125&125&125\\
+275&78&0&0&27\\
+\bottomrule
+\end{tabular}
+\par\smallskip
+\begin{minipage}{.96\linewidth}\scriptsize
+Dashes indicate infeasibility. Quota 51 preserves the baseline count without requiring the same 51 identities. The three rightmost columns count replacements relative to the Pareto list.
+\end{minipage}
+\end{table}
+
+The pool contained 17,835 scaffold labels, but the largest group occupied 275 baseline places. At cap two the pool had room for 22,518 total entries, well above the requested list size. Its joint capacity was only 28. A cap of eight allowed at most 50 joint entries, and a cap of nine allowed 52. Thus nine was the smallest cap consistent with preserving a count of 51. Fig.~\ref{fig:bounds} and Table~\ref{tab:capacity} show how the limit changes with the cap.
+
+At cap ten, $B=746$, $A=41$, $L=754$ and $U=9$. Applying the cap alone forces 754 replacements. Preserving a count of 51 requires one additional exchange, while attaining the ceiling of 54 requires four more than enforcing the cap alone. This separates the cost of enforcing diversity from the cost of the quota.
+
+All 229,510 enumerated small cases agreed with the formula, including 84,079 infeasible queries. The 56 integer programs on the reconstructed full pool also agreed on feasibility and, where feasible, optimal turnover. These are implementation checks. The general guarantee follows from the proof.
+
+\subsection{Support depends on the reference definition}
+We refitted the distance cutoffs from the 95 target training examples. The 95th-percentile two-distance rule reproduced all archived domain flags in the reconstructed pool. At that percentile the target-input rule alone admitted 196 shortlisted entries, the fingerprint rule alone admitted 559, and their intersection admitted 116. The corresponding joint counts were 93, 314 and 51. The rule and percentile materially affected the attainable count (Table~\ref{tab:sensitivity}).
+
+\begin{table}[!t]
+\caption{Distance sensitivity, holding the Pareto list fixed}
+\label{tab:sensitivity}
+\centering\footnotesize
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+Percentile & Pool in AD & Pool joint & List in AD & List joint\\\midrule
+90&326&42&64&27\\
+95&507&78&116&51\\
+97.5&611&95&148&62\\
+99&652&104&152&65\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\input{extensions}
+\section{Discussion}
+The answer to whether reranking can repair the screen depends on the objective. For the original $+1.5$ margin, no rearrangement can succeed. For the primary seed and exploratory joint criterion, ranking can recover up to 27 additional entries at the original list size without an effective cap. If a separate policy permits only two entries per scaffold, even matching the original joint count becomes impossible. These conclusions follow from group counts alone and apply regardless of the ranking algorithm.
+
+The RL experiments offer a complementary interpretation. Higher per-draw profile yield coexisted with a smaller number of distinct structures. A within-batch diversity check could pass even though repeated sampling across batches produced extensive duplication. This is consistent with the broader concern that optimizing a surrogate can narrow the distribution it is asked to evaluate \cite{langevin,yoshi}. The uniform list benchmark, matched generator controls and fixed-pool ablations address different questions. None directly measures experimental enrichment.
+
+The theorem specializes a constrained selection problem to disjoint categories and one binary condition. Its practical value is that a screening team can compute the full feasible quota curve without repeated candidate scoring or solver calls. A general solver remains appropriate when policy constraints overlap or replacement costs vary. The rank derivation places the formula within established greedy theory \cite{edmonds,gorski}. The timing comparison measures performance against the tested integer formulation only. It does not establish an advantage over specialized matroid algorithms.
+
+\subsection{Limitations and reproducibility}
+The activity models combine distinct assay types and use sparse target data. Among 66 development \ic{} observations, none had a complete matched comparator panel in the archive. Only nine of 61 \kd{} observations had complete panels. The planned retrieval analysis for unfamiliar \ic{} structures was also underpowered. Only seven had maximum training similarity below 0.65, leaving no informative top-three fold comparison. A positive modeled margin can be small relative to prediction error, and target support says nothing conclusive about the reliability of every comparator.
+
+Three agents supplied both matched comparisons and large campaigns. Seeds 303 and 404 contributed training and policy evaluation results only. The small number of training seeds does not justify population-level significance claims. Library samples had more measured-key overlap than generated samples, and exclusions may change with structure standardization. All sensitivity tests on the original ranking are retrospective. The chosen caps are illustrative.
+
+No synthetic routes, docking evidence or experimental measurements were obtained for this pool. Absence from the measured archive is insufficient to establish patent or chemical novelty. No new TNK1 inhibitor is claimed.
+
+\section{Conclusion}
+The TNK1 case study separates the number of entries available, the number a ranking method retrieves and the number a diversity policy allows. The accepted agents yielded more profile passes than matched controls, but the three large pools still contained no structure meeting the original margin. For a weaker joint diagnostic, a two-per-scaffold cap reduced the maximum from 78--89 to 28--31 across the three screens. A capacity calculation can identify which shortlist objectives are impossible before interpreting the scores of individual proposals.
+
+\section*{Data and Code Availability}
+The accompanying package includes anonymous group counts, an implementation of the bound, a brute-force verifier, integer-program checks, aggregate results and plotting code. Reproducing training and molecular scoring additionally requires the original project archive and models. Their public distribution has not been verified.
+
+\section*{Author Review and Disclosure}
+This draft was prepared with AI assistance for writing, analysis and code generation. Authorship, funding, competing interests, data permissions and venue-specific disclosure statements require author verification before submission.
+
+\input{references}
+\end{document}

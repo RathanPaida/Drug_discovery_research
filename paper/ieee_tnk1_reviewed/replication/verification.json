@@ -1,0 +1,19 @@
+{
+  "stages": 20,
+  "retries": 0,
+  "raw_smiles": {
+    "union": 477719,
+    "in_all": 32779,
+    "sum_counts": 600000
+  },
+  "shortlist_connectivity": {
+    "union": 2997,
+    "in_all": 456,
+    "sum_counts": 4500
+  },
+  "joint_connectivity": {
+    "union": 84,
+    "in_all": 25,
+    "sum_counts": 148
+  }
+}
